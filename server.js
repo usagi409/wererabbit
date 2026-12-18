@@ -1,31 +1,330 @@
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
+import { randomUUID, randomInt } from "node:crypto";
 
 const PORT = process.env.PORT || 10000;
+const MIN_PLAYERS = 4;
+const MAX_PLAYERS = 15;
+const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師" };
 
-const server = createServer((req, res) => {
-  res.writeHead(200, {
-    "Content-Type": "text/plain; charset=utf-8"
-  });
-  res.end("OK\n");
+const httpServer = createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("werewolf server\n");
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server: httpServer });
+const rooms = new Map();
+
+const send = (ws, obj) => { if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj)); };
+const sendTo = (p, obj) => send(p.ws, obj);
+const alivePlayers = (room) => [...room.players.values()].filter(p => p.alive);
+const aliveWolves = (room) => alivePlayers(room).filter(p => p.role === "werewolf");
+
+function makeCode() {
+  while (true) {
+    const code = String(randomInt(100000, 999999));
+    if (!rooms.has(code)) return code;
+  }
+}
+
+function cleanName(name) {
+  return String(name ?? "").trim().slice(0, 20);
+}
+
+function system(room, text) {
+  for (const p of room.players.values()) sendTo(p, { type: "system", text });
+}
+
+function playerView(room, p) {
+  return {
+    type: "state",
+    code: room.code,
+    phase: room.phase,
+    day: room.day,
+    hostId: room.hostId,
+    you: p.id,
+    role: p.role,
+    teammates: p.role === "werewolf"
+      ? [...room.players.values()].filter(q => q.role === "werewolf").map(q => q.id)
+      : null,
+    divineHistory: p.role === "seer" ? (room.divineResults.get(p.id) ?? []) : null,
+    players: [...room.players.values()].map(q => ({
+      id: q.id,
+      name: q.name,
+      alive: q.alive,
+      role: (q.revealed || q.id === p.id) ? q.role : null,
+      disconnected: !q.ws,
+    })),
+    votesCast: alivePlayers(room).filter(q => room.votes.has(q.id)).length,
+    votesNeeded: alivePlayers(room).length,
+    yourVote: room.votes.get(p.id) ?? null,
+    yourAttack: room.attacks.get(p.id) ?? null,
+    yourDivine: room.divines.get(p.id) ?? null,
+    wolvesActed: aliveWolves(room).filter(q => room.attacks.has(q.id)).length,
+    wolvesNeeded: aliveWolves(room).length,
+    winner: room.winner,
+  };
+}
+
+function broadcastState(room) {
+  for (const p of room.players.values()) sendTo(p, playerView(room, p));
+}
+
+function joinRoom(room, ws, name) {
+  const p = { ws, id: ws.id, name, alive: true, role: null, revealed: false };
+  room.players.set(ws.id, p);
+  ws.roomCode = room.code;
+  send(ws, { type: "joined", code: room.code, you: ws.id });
+  system(room, `${name} が参加しました`);
+  broadcastState(room);
+}
+
+function startGame(room) {
+  const players = [...room.players.values()];
+  const n = players.length;
+  const wolfCount = Math.max(1, Math.floor(n / 4));
+  const roles = [];
+  for (let i = 0; i < wolfCount; i++) roles.push("werewolf");
+  roles.push("seer");
+  while (roles.length < n) roles.push("villager");
+  for (let i = roles.length - 1; i > 0; i--) {
+    const j = randomInt(0, i + 1);
+    [roles[i], roles[j]] = [roles[j], roles[i]];
+  }
+  players.forEach((p, i) => { p.role = roles[i]; p.alive = true; p.revealed = false; });
+  room.votes = new Map();
+  room.attacks = new Map();
+  room.divines = new Map();
+  room.divineResults = new Map();
+  room.day = 1;
+  room.phase = "night";
+  system(room, "ゲーム開始！ 第1夜。人狼は襲撃先を、占い師は占い先を選んでください。");
+  broadcastState(room);
+}
+
+function checkWin(room) {
+  const alive = alivePlayers(room);
+  const wolves = alive.filter(p => p.role === "werewolf").length;
+  const others = alive.length - wolves;
+  if (wolves === 0) return "village";
+  if (wolves >= others) return "werewolf";
+  return null;
+}
+
+function endIfWin(room) {
+  const w = checkWin(room);
+  if (!w) return false;
+  room.phase = "end";
+  room.winner = w;
+  for (const p of room.players.values()) p.revealed = true;
+  system(room, w === "village" ? "🎉 村陣営の勝利！" : "🐺 人狼陣営の勝利！");
+  broadcastState(room);
+  return true;
+}
+
+function resolveNightIfReady(room) {
+  if (room.phase !== "night") return;
+  const wolves = aliveWolves(room);
+  if (!wolves.every(w => room.attacks.has(w.id))) return;
+  const seer = alivePlayers(room).find(p => p.role === "seer");
+  if (seer && !room.divines.has(seer.id)) return;
+
+  let targetId = null;
+  if (wolves.length) {
+    const counts = new Map();
+    for (const w of wolves) {
+      const t = room.attacks.get(w.id);
+      counts.set(t, (counts.get(t) ?? 0) + 1);
+    }
+    let best = null, bestCount = 0, tie = false;
+    for (const [t, c] of counts) {
+      if (c > bestCount) { best = t; bestCount = c; tie = false; }
+      else if (c === bestCount) tie = true;
+    }
+    if (!tie) targetId = best;
+  }
+
+  if (seer && room.divines.has(seer.id)) {
+    const t = room.players.get(room.divines.get(seer.id));
+    const isWolf = t.role === "werewolf";
+    if (!room.divineResults.has(seer.id)) room.divineResults.set(seer.id, []);
+    room.divineResults.get(seer.id).push({ targetId: t.id, name: t.name, isWolf });
+    sendTo(seer, { type: "divine", name: t.name, isWolf });
+  }
+
+  room.phase = "day";
+  room.votes = new Map();
+  if (targetId) {
+    const t = room.players.get(targetId);
+    t.alive = false;
+    t.revealed = true;
+    system(room, `朝になりました。${t.name} が襲撃されました。役職は ${ROLE_NAMES[t.role]} でした。`);
+  } else {
+    system(room, "朝になりました。昨夜は平和な夜でした。");
+  }
+  if (endIfWin(room)) return;
+  system(room, `第${room.day}日。話し合って投票してください（全員投票で自動開票）。`);
+  broadcastState(room);
+}
+
+function resolveVoteIfReady(room) {
+  if (room.phase !== "day") return;
+  const alive = alivePlayers(room);
+  if (!alive.every(q => room.votes.has(q.id))) return;
+
+  const counts = new Map();
+  for (const q of alive) {
+    const t = room.votes.get(q.id);
+    if (t !== "abstain") counts.set(t, (counts.get(t) ?? 0) + 1);
+  }
+  let best = null, bestCount = 0, tie = false;
+  for (const [t, c] of counts) {
+    if (c > bestCount) { best = t; bestCount = c; tie = false; }
+    else if (c === bestCount) tie = true;
+  }
+
+  if (best && !tie) {
+    const t = room.players.get(best);
+    t.alive = false;
+    t.revealed = true;
+    system(room, `${t.name} が処刑されました。役職は ${ROLE_NAMES[t.role]} でした。`);
+  } else {
+    system(room, "同票のため、誰も処刑されませんでした。");
+  }
+  if (endIfWin(room)) return;
+
+  room.day += 1;
+  room.phase = "night";
+  room.votes = new Map();
+  room.attacks = new Map();
+  room.divines = new Map();
+  system(room, `第${room.day}夜。人狼は襲撃先を、占い師は占い先を選んでください。`);
+  broadcastState(room);
+}
+
+function vote(room, p, targetId) {
+  if (room.phase !== "day" || !p.alive) return;
+  if (targetId === "abstain") {
+    room.votes.set(p.id, "abstain");
+  } else {
+    const t = room.players.get(targetId);
+    if (!t || !t.alive || t.id === p.id) return;
+    room.votes.set(p.id, targetId);
+  }
+  broadcastState(room);
+  resolveVoteIfReady(room);
+}
+
+function nightAction(room, p, kind, targetId) {
+  if (room.phase !== "night" || !p.alive) return;
+  if (kind === "attack" && p.role !== "werewolf") return;
+  if (kind === "divine" && p.role !== "seer") return;
+  const target = room.players.get(targetId);
+  if (!target || !target.alive || target.id === p.id) return;
+  if (kind === "divine") {
+    const hist = room.divineResults.get(p.id) ?? [];
+    if (hist.some(h => h.targetId === targetId)) {
+      return sendTo(p, { type: "error", message: "その人は既に占い済みです" });
+    }
+    room.divines.set(p.id, targetId);
+  } else {
+    room.attacks.set(p.id, targetId);
+  }
+  broadcastState(room);
+  resolveNightIfReady(room);
+}
+
+function handleDisconnect(ws) {
+  const room = rooms.get(ws.roomCode);
+  if (!room) return;
+  const p = room.players.get(ws.id);
+  if (!p) return;
+
+  if (room.phase === "lobby" || room.phase === "end") {
+    room.players.delete(ws.id);
+    if (room.hostId === ws.id) {
+      room.hostId = [...room.players.values()][0]?.id ?? null;
+    }
+    if (room.players.size === 0) { rooms.delete(room.code); return; }
+    system(room, `${p.name} が退出しました`);
+    broadcastState(room);
+    return;
+  }
+
+  p.ws = null;
+  if (p.alive) {
+    p.alive = false;
+    p.revealed = true;
+    room.votes.delete(p.id);
+    room.attacks.delete(p.id);
+    room.divines.delete(p.id);
+    system(room, `${p.name} が切断しました。死亡扱いとします（${ROLE_NAMES[p.role]}）。`);
+    if (endIfWin(room)) return;
+    if (room.phase === "day") resolveVoteIfReady(room);
+    else resolveNightIfReady(room);
+  }
+  broadcastState(room);
+}
 
 wss.on("connection", (ws) => {
-  console.log("connected");
-
-  ws.send(JSON.stringify({
-    type: "hello",
-    message: "Render WebSocket接続OK"
-  }));
+  ws.id = randomUUID();
 
   ws.on("message", (raw) => {
-    console.log("received:", raw.toString());
-    ws.send(raw.toString());
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return send(ws, { type: "error", message: "JSONが不正" }); }
+
+    const room = rooms.get(ws.roomCode);
+    const me = room ? room.players.get(ws.id) : null;
+
+    if (msg.type === "create") {
+      if (room) return send(ws, { type: "error", message: "既に部屋に入っています" });
+      const name = cleanName(msg.name);
+      if (!name) return send(ws, { type: "error", message: "名前を入力してください" });
+      const code = makeCode();
+      const r = {
+        code, hostId: ws.id, phase: "lobby", day: 0, winner: null,
+        players: new Map(), votes: new Map(), attacks: new Map(),
+        divines: new Map(), divineResults: new Map(),
+      };
+      rooms.set(code, r);
+      joinRoom(r, ws, name);
+      return;
+    }
+
+    if (msg.type === "join") {
+      if (room) return send(ws, { type: "error", message: "既に部屋に入っています" });
+      const name = cleanName(msg.name);
+      if (!name) return send(ws, { type: "error", message: "名前を入力してください" });
+      const r = rooms.get(String(msg.code ?? "").trim().toUpperCase());
+      if (!r) return send(ws, { type: "error", message: "部屋が見つかりません" });
+      if (r.phase !== "lobby") return send(ws, { type: "error", message: "既にゲーム開始済みです" });
+      if (r.players.size >= MAX_PLAYERS) return send(ws, { type: "error", message: "満員です" });
+      joinRoom(r, ws, name);
+      return;
+    }
+
+    if (!me) return;
+
+    if (msg.type === "start") {
+      if (room.phase !== "lobby") return;
+      if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
+      if (room.players.size < MIN_PLAYERS) return send(ws, { type: "error", message: `開始には${MIN_PLAYERS}人以上必要です` });
+      startGame(room);
+    }
+
+    if (msg.type === "chat") {
+      if (!me.alive) return;
+      const text = String(msg.text ?? "").slice(0, 300);
+      if (!text.trim()) return;
+      for (const q of room.players.values()) sendTo(q, { type: "chat", name: me.name, text });
+    }
+
+    if (msg.type === "vote") vote(room, me, String(msg.targetId ?? ""));
+    if (msg.type === "attack") nightAction(room, me, "attack", String(msg.targetId ?? ""));
+    if (msg.type === "divine") nightAction(room, me, "divine", String(msg.targetId ?? ""));
   });
+
+  ws.on("close", () => handleDisconnect(ws));
 });
 
-server.listen(PORT, () => {
-  console.log("listening on", PORT);
-});
+httpServer.listen(PORT, () => console.log("listening on", PORT));
