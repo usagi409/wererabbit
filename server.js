@@ -6,14 +6,14 @@ const PORT = process.env.PORT || 10000;
 const MIN_PLAYERS = 4;
 const MAX_PLAYERS = 15;
 const MAX_ROLE_COUNT = 15;
-const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師", none: "無職" };
+const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師" };
 const DIVINE_MODES = ["faction", "role", "bw"];
 
-/* 実装済み役職の陣営マップ（役職を増やすときはここにも足す） */
+/* 実装済み役職の陣営マップ（村人は自動補填枠なのでプールに入れない） */
 const FACTION_ROLES = {
   wolf: ["werewolf"],
   third: [],
-  villager: ["villager", "seer"],
+  villager: ["seer"],
 };
 const FACTION_TITLES = { wolf: "人狼陣営", third: "第三陣営", villager: "村人陣営" };
 
@@ -56,7 +56,6 @@ function system(room, text) {
 function factionOf(role) {
   if (role === "werewolf") return "人狼陣営";
   if (role === "villager" || role === "seer") return "村人陣営";
-  if (role === "none") return "村人陣営";
   return "第三陣営";
 }
 
@@ -133,7 +132,6 @@ function summarizeRoles(list) {
   for (const id of ["werewolf", "seer", "villager"]) {
     if (c[id]) parts.push(`${ROLE_NAMES[id]}${c[id]}`);
   }
-  if (c.none) parts.push(`無職${c.none}`);
   return parts.join(" / ");
 }
 
@@ -163,13 +161,14 @@ function startGame(room) {
 
     const taken = pool.slice(0, slots);
     if (pool.length > slots) {
-      notes.push(`${FACTION_TITLES[f]}の枠(${slots})超過: ${pool.length - slots}件は抽選落ち（無職扱いへ）`);
+      notes.push(`${FACTION_TITLES[f]}の枠(${slots})超過: ${pool.length - slots}件は抽選落ち`);
     }
     assigned.push(...taken);
     remaining -= taken.length;
   }
 
-  while (assigned.length < n) assigned.push("none");
+  /* どの枠にも入らなかった人は村人（自動補填） */
+  while (assigned.length < n) assigned.push("villager");
   shuffle(assigned);
   players.forEach((p, i) => { p.role = assigned[i]; p.alive = true; p.revealed = false; });
 
@@ -423,7 +422,6 @@ wss.on("connection", (ws) => {
           roles: {
             werewolf: { count: 1, chance: 100 },
             seer: { count: 1, chance: 100 },
-            villager: { count: 15, chance: 100 },
           },
         },
         players: new Map(), votes: new Map(), attacks: new Map(),
@@ -501,12 +499,6 @@ wss.on("connection", (ws) => {
       if (Number.isInteger(msg.seerChance)) {
         s.roles.seer.chance = Math.min(Math.max(0, msg.seerChance), 100);
       }
-      if (Number.isInteger(msg.villagerCount)) {
-        s.roles.villager.count = Math.min(Math.max(0, msg.villagerCount), MAX_ROLE_COUNT);
-      }
-      if (Number.isInteger(msg.villagerChance)) {
-        s.roles.villager.chance = Math.min(Math.max(0, msg.villagerChance), 100);
-      }
       broadcastState(room);
       return;
     }
@@ -515,6 +507,14 @@ wss.on("connection", (ws) => {
       if (room.phase !== "lobby") return;
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
       if (room.players.size < MIN_PLAYERS) return send(ws, { type: "error", message: `開始には${MIN_PLAYERS}人以上必要です` });
+      const wSlot = room.settings.factionSlots.wolf;
+      const wRole = room.settings.roles.werewolf;
+      if (wSlot < 1 || wRole.count < 1 || wRole.chance < 1) {
+        return send(ws, {
+          type: "error",
+          message: "開始できません: 人狼陣営の枠1以上・人狼の人数1以上・確率1%以上が必要です",
+        });
+      }
       startGame(room);
       return;
     }
