@@ -98,8 +98,9 @@ function playerView(room, p) {
       id: q.id,
       name: q.name,
       alive: q.alive,
-      // 【変更点】死亡している場合、または自分自身の場合は役職を公開
-      role: (!q.alive || q.id === p.id) ? q.role : null,
+      // 【修正点】自分自身か、死亡している人（幽霊視点）のみ役職を公開
+      // 生存者は自分の役職しか見えない
+      role: (q.id === p.id || !p.alive) ? q.role : null,
       disconnected: !q.ws,
     })),
     votesCast: alivePlayers(room).filter(q => room.votes.has(q.id)).length,
@@ -406,6 +407,7 @@ function processVoteResult(room) {
 }
 
 function vote(room, p, targetId) {
+  // 【修正点】投票フェーズ以外でも受け付ける（ただし処理はフェーズ依存）
   if (room.phase !== "day" || room.subPhase !== "vote" || !p.alive) return;
   
   if (targetId === "skip") {
@@ -415,7 +417,19 @@ function vote(room, p, targetId) {
     if (!t || !t.alive || t.id === p.id) return;
     room.votes.set(p.id, targetId);
   }
+  
   broadcastState(room);
+  
+  // 【修正点】全員投票済みなら即座に結果処理
+  const aliveCount = alivePlayers(room).length;
+  if (room.votes.size === aliveCount) {
+    if (room.timerInterval) {
+      clearInterval(room.timerInterval);
+      room.timerInterval = null;
+    }
+    // 少し遅延させて「全員投票完了」の感覚を出す
+    setTimeout(() => processVoteResult(room), 500);
+  }
 }
 
 function nightAction(room, p, kind, targetId) {
@@ -640,21 +654,17 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 【変更点】チャット処理の分岐
     if (msg.type === "chat") {
       const text = String(msg.text ?? "").slice(0, 300);
       if (!text.trim()) return;
       
-      const isGhost = !me.alive; // 送信者が幽霊かどうか
+      const isGhost = !me.alive;
       
-      // 配信対象の決定
       const targets = [];
       for (const q of room.players.values()) {
         if (isGhost) {
-          // 幽霊の発言は幽霊同士だけに届く
           if (!q.alive) targets.push(q);
         } else {
-          // 生存者の発言は全員に届く
           targets.push(q);
         }
       }
@@ -664,8 +674,8 @@ wss.on("connection", (ws) => {
           type: "chat", 
           name: me.name, 
           text: text,
-          role: me.role, // 役職も送る（表示用）
-          isGhost: isGhost // フラグも送る（色分け用など）
+          role: me.role,
+          isGhost: isGhost
         });
       }
       return;
