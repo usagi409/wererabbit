@@ -8,12 +8,10 @@ const MAX_PLAYERS = 15;
 const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師", madman: "狂人", none: "無職" };
 const DIVINE_MODES = ["faction", "role", "bw"];
 
-/* 実装済み＋未実装予定の役職マップ */
-/* 狂人は村人陣営扱いにする */
 const FACTION_ROLES = {
-  wolf: ["werewolf"], // ノーマル人狼のみ（他は未実装 or 補完用）
-  third: [],          // 未実装
-  villager: ["villager", "seer", "madman"], // 狂人をここに追加
+  wolf: ["werewolf"],
+  third: [],
+  villager: ["villager", "seer", "madman"],
 };
 const FACTION_TITLES = { wolf: "人狼陣営", third: "第三陣営", villager: "村人陣営" };
 
@@ -82,6 +80,8 @@ function playerView(room, p) {
     type: "state",
     code: room.code,
     phase: room.phase,
+    subPhase: room.subPhase, // 'discuss' or 'vote'
+    timeLeft: room.timeLeft,
     day: room.day,
     hostId: room.hostId,
     you: p.id,
@@ -91,7 +91,7 @@ function playerView(room, p) {
       ? [...room.players.values()].filter(q => q.role === "werewolf").map(q => q.id)
       : null,
     divineHistory: p.role === "seer" ? (room.divineResults.get(p.id) ?? []) : null,
-    votes: (room.phase === "day" && !room.settings.anonVote)
+    votes: (room.subPhase === "vote" && !room.settings.anonVote)
       ? Object.fromEntries(room.votes)
       : null,
     players: [...room.players.values()].map(q => ({
@@ -129,7 +129,6 @@ function summarizeRoles(list) {
   const c = {};
   for (const r of list) c[r] = (c[r] ?? 0) + 1;
   const parts = [];
-  // 表示順：人狼 -> 狂人 -> 占い師 -> 村人 -> 無職
   if (c.werewolf) parts.push(`${ROLE_NAMES.werewolf}${c.werewolf}`);
   if (c.madman) parts.push(`${ROLE_NAMES.madman}${c.madman}`);
   if (c.seer) parts.push(`${ROLE_NAMES.seer}${c.seer}`);
@@ -142,19 +141,17 @@ function startGame(room) {
   const players = [...room.players.values()];
   const n = players.length;
   
-  // 厳密チェック：枠の合計が人数と一致しているか
   const totalSlots = (room.settings.factionSlots.wolf || 0) + 
                      (room.settings.factionSlots.third || 0) + 
                      (room.settings.factionSlots.villager || 0);
   
   if (totalSlots !== n) {
-    system(room, `エラー: 設定された枠の合計(${totalSlots})が人数(${n})と一致しません。設定を確認してください。`);
+    system(room, `エラー: 設定された枠の合計(${totalSlots})が人数(${n})と一致しません。`);
     return;
   }
 
   const assigned = [];
 
-  // 各陣営の役職割り当て処理
   for (const f of ["wolf", "third", "villager"]) {
     const slots = room.settings.factionSlots[f] || 0;
     if (slots <= 0) continue;
@@ -162,14 +159,12 @@ function startGame(room) {
     const pool = [];
     const availableRoles = FACTION_ROLES[f];
     
-    // 特殊役職（村人以外）を確率でプールに入れる
     for (const id of availableRoles) {
-      if (id === 'villager') continue; // 村人は後で埋めるのでスキップ
+      if (id === 'villager') continue;
 
       const rs = room.settings.roles[id];
       if (!rs || rs.count <= 0) continue;
       
-      // 確率ロール：設定した人数ぶんサイコロを振る
       let added = 0;
       for(let i=0; i<rs.count; i++) {
           if (randomInt(0, 100) < rs.chance) {
@@ -179,35 +174,21 @@ function startGame(room) {
       }
     }
 
-    // 人狼陣営特有のルール：枠が余ったらノーマル人狼で埋める
     if (f === "wolf") {
-        while (pool.length < slots) {
-            pool.push("werewolf");
-        }
+        while (pool.length < slots) pool.push("werewolf");
     }
-
-    // 村人陣営のルール：枠が余ったら村人で埋める
     if (f === "villager") {
-        while (pool.length < slots) {
-            pool.push("villager");
-        }
+        while (pool.length < slots) pool.push("villager");
     }
-    
-    // 第三陣営も一応埋めておく（未実装役職が多いので、余ったら無職で埋める）
     if (f === "third") {
-         while (pool.length < slots) {
-            pool.push("none"); 
-        }
+         while (pool.length < slots) pool.push("none");
     }
 
-    // プールをシャッフルして、枠の数だけ取り出す
     shuffle(pool);
     const taken = pool.slice(0, slots);
-    
     assigned.push(...taken);
   }
 
-  // 最終シャッフル（全員にランダム配布）
   shuffle(assigned);
   
   players.forEach((p, i) => { 
@@ -222,6 +203,8 @@ function startGame(room) {
   room.divineResults = new Map();
   room.day = 1;
   room.phase = "night";
+  room.subPhase = null;
+  room.timeLeft = 0;
 
   system(room, `ゲーム開始！ 構成: ${summarizeRoles(assigned)}`);
   
@@ -248,7 +231,6 @@ function startGame(room) {
 function checkWin(room) {
   const alive = alivePlayers(room);
   const wolves = alive.filter(p => p.role === "werewolf").length;
-  // 狂人も村人陣営なので、村人側の人数に含まれる
   const others = alive.length - wolves;
   if (wolves === 0) return "village";
   if (wolves >= others) return "werewolf";
@@ -302,8 +284,12 @@ function resolveNightIfReady(room) {
     sendTo(s, { type: "divine", name: t.name, isWolf, result });
   }
 
+  // 夜明け → 議論フェーズ開始
   room.phase = "day";
-  room.votes = new Map();
+  room.subPhase = "discuss";
+  room.timeLeft = room.settings.discussTime;
+  room.votes = new Map(); // リセット
+  
   if (targetId) {
     const t = room.players.get(targetId);
     t.alive = false;
@@ -314,41 +300,104 @@ function resolveNightIfReady(room) {
   } else {
     system(room, "朝になりました。昨夜は平和な夜でした。");
   }
+  
   if (endIfWin(room)) return;
-  system(room, `第${room.day}日。話し合って投票してください（全員投票で自動開票）。`);
+
+  system(room, `第${room.day}日。議論時間 (${room.settings.discussTime}秒) です。投票はまだできません。`);
   broadcastState(room);
+
+  // 議論タイマー開始
+  startTimer(room);
 }
 
-function resolveVoteIfReady(room) {
-  if (room.phase !== "day") return;
-  const alive = alivePlayers(room);
-  if (!alive.every(q => room.votes.has(q.id))) return;
+function startTimer(room) {
+  if (room.timerInterval) clearInterval(room.timerInterval);
+  
+  room.timerInterval = setInterval(() => {
+    if (room.phase !== "day") {
+      clearInterval(room.timerInterval);
+      room.timerInterval = null;
+      return;
+    }
 
+    room.timeLeft--;
+    
+    // タイマー更新通知（毎秒全クライアントに state を送ると重いので、必要ならここだけ特別扱いするか、state で管理）
+    // ここでは簡易的に state をブロードキャスト（実装負荷によっては調整が必要）
+    broadcastState(room);
+
+    if (room.timeLeft <= 0) {
+      clearInterval(room.timerInterval);
+      room.timerInterval = null;
+      
+      if (room.subPhase === "discuss") {
+        // 議論終了 → 投票開始
+        room.subPhase = "vote";
+        room.timeLeft = room.settings.voteTime;
+        room.votes.clear(); // 議論中の誤投票防止のためリセット（あるいは残しても良いがリセット推奨）
+        system(room, `議論時間終了。投票時間 (${room.settings.voteTime}秒) に移ります。投票してください。`);
+        broadcastState(room);
+        
+        // 投票タイマー開始
+        startTimer(room);
+      } else if (room.subPhase === "vote") {
+        // 投票終了 → 開票
+        processVoteResult(room);
+      }
+    }
+  }, 1000);
+}
+
+function processVoteResult(room) {
+  if (room.phase !== "day") return;
+  
+  const alive = alivePlayers(room);
   const counts = new Map();
+  
+  // 有効票のみカウント（スキップも含む）
   for (const q of alive) {
     const t = room.votes.get(q.id);
-    if (t !== "abstain") counts.set(t, (counts.get(t) ?? 0) + 1);
-  }
-  let best = null, bestCount = 0, tie = false;
-  for (const [t, c] of counts) {
-    if (c > bestCount) { best = t; bestCount = c; tie = false; }
-    else if (c === bestCount) tie = true;
+    if (t) { // undefined や null は無投票扱いなのでカウントしない
+      counts.set(t, (counts.get(t) ?? 0) + 1);
+    }
   }
 
-  if (best && !tie) {
-    const t = room.players.get(best);
-    t.alive = false;
-    t.revealed = room.settings.revealExecuted;
-    system(room, t.revealed
-      ? `${t.name} が処刑されました。役職は ${ROLE_NAMES[t.role]} でした。`
-      : `${t.name} が処刑されました。`);
-  } else {
-    system(room, "同票のため、誰も処刑されませんでした。");
+  let best = null, bestCount = 0, tie = false;
+  
+  // 最多票を探す
+  for (const [target, count] of counts) {
+    if (count > bestCount) {
+      best = target;
+      bestCount = count;
+      tie = false;
+    } else if (count === bestCount) {
+      tie = true;
+    }
   }
+
+  // 結果アナウンス
+  if (best && !tie) {
+    if (best === "skip") {
+      system(room, `投票結果：スキップが最多票 (${bestCount}票) でした。今日は誰も処刑されません。`);
+    } else {
+      const t = room.players.get(best);
+      t.alive = false;
+      t.revealed = room.settings.revealExecuted;
+      system(room, t.revealed
+        ? `投票結果：${t.name} が処刑されました。役職は ${ROLE_NAMES[t.role]} でした。`
+        : `投票結果：${t.name} が処刑されました。`);
+    }
+  } else {
+    system(room, "投票結果：同票のため、誰も処刑されませんでした。");
+  }
+
   if (endIfWin(room)) return;
 
+  // 次の夜へ
   room.day += 1;
   room.phase = "night";
+  room.subPhase = null;
+  room.timeLeft = 0;
   room.votes = new Map();
   room.attacks = new Map();
   room.divines = new Map();
@@ -365,16 +414,18 @@ function resolveVoteIfReady(room) {
 }
 
 function vote(room, p, targetId) {
-  if (room.phase !== "day" || !p.alive) return;
-  if (targetId === "abstain") {
-    room.votes.set(p.id, "abstain");
+  // 投票フェーズ以外では受け付けない
+  if (room.phase !== "day" || room.subPhase !== "vote" || !p.alive) return;
+  
+  if (targetId === "skip") {
+    room.votes.set(p.id, "skip");
   } else {
     const t = room.players.get(targetId);
     if (!t || !t.alive || t.id === p.id) return;
     room.votes.set(p.id, targetId);
   }
   broadcastState(room);
-  resolveVoteIfReady(room);
+  // 自動開票はタイマー任せなので何もしない
 }
 
 function nightAction(room, p, kind, targetId) {
@@ -427,8 +478,12 @@ function processLeave(ws, kind) {
         ? `${p.name} が退出しました。死亡扱いとします。`
         : `${p.name} が切断しました。死亡扱いとします。`);
       if (!endIfWin(room)) {
-        if (room.phase === "day") resolveVoteIfReady(room);
-        else resolveNightIfReady(room);
+        if (room.phase === "day") {
+           // 昼の場合、タイマーはそのまま走らせる（または即座に処理することも可能だが、ここでは放置）
+           // 投票済みの場合はそのままカウントされる（死んでも票は有効とするか無効にするかはルールによるが、ここでは有効のまま）
+        } else {
+           resolveNightIfReady(room);
+        }
       }
     }
     const connected = [...room.players.values()].some(q => q.ws);
@@ -459,19 +514,21 @@ wss.on("connection", (ws) => {
       const code = makeCode();
       const r = {
         code, hostId: ws.id, phase: "lobby", day: 0, winner: null,
+        subPhase: null, timeLeft: 0, timerInterval: null,
         settings: {
           firstNightAttack: true,
           anonVote: true,
           revealExecuted: false,
           revealVictim: false,
           seerResultMode: "bw",
-          // デフォルト：人狼1, 村人(n-1), 第三0
+          discussTime: 60, // デフォルト60秒
+          voteTime: 120,   // デフォルト120秒
           factionSlots: { wolf: 1, villager: 3, third: 0 }, 
           roles: {
             werewolf: { count: 1, chance: 100 },
             seer: { count: 1, chance: 100 },
-            madman: { count: 0, chance: 0 }, // 狂人デフォルト0
-            villager: { count: 10, chance: 100 }, // 村人は設定無視されるのでダミー値
+            madman: { count: 0, chance: 0 },
+            villager: { count: 10, chance: 100 },
           },
         },
         players: new Map(), votes: new Map(), attacks: new Map(),
@@ -526,6 +583,9 @@ wss.on("connection", (ws) => {
       if (typeof msg.revealExecuted === "boolean") s.revealExecuted = msg.revealExecuted;
       if (typeof msg.revealVictim === "boolean") s.revealVictim = msg.revealVictim;
       if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
+      
+      if (Number.isInteger(msg.discussTime)) s.discussTime = Math.min(Math.max(0, msg.discussTime), 120);
+      if (Number.isInteger(msg.voteTime)) s.voteTime = Math.min(Math.max(0, msg.voteTime), 300);
 
       if (Number.isInteger(msg.wolfSlots)) s.factionSlots.wolf = Math.min(Math.max(0, msg.wolfSlots), MAX_PLAYERS);
       if (Number.isInteger(msg.villagerSlots)) s.factionSlots.villager = Math.min(Math.max(0, msg.villagerSlots), MAX_PLAYERS);
@@ -552,12 +612,11 @@ wss.on("connection", (ws) => {
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
       if (room.players.size < MIN_PLAYERS) return send(ws, { type: "error", message: `開始には${MIN_PLAYERS}人以上必要です` });
       
-      // 厳密チェック：枠の合計が人数と一致しているか
       const totalSlots = (room.settings.factionSlots.wolf || 0) + 
                          (room.settings.factionSlots.third || 0) + 
                          (room.settings.factionSlots.villager || 0);
       if (totalSlots !== room.players.size) {
-        return send(ws, { type: "error", message: `枠の合計(${totalSlots})が人数(${room.players.size})と一致していません。設定を見直してください。` });
+        return send(ws, { type: "error", message: `枠の合計(${totalSlots})が人数(${room.players.size})と一致していません。` });
       }
       
       startGame(room);
@@ -569,12 +628,15 @@ wss.on("connection", (ws) => {
       if (room.hostId !== ws.id) {
         return send(ws, { type: "error", message: "ロビーに戻せるのはホストだけです" });
       }
+      if (room.timerInterval) clearInterval(room.timerInterval);
       for (const [id, p] of [...room.players]) {
         if (!p.ws) room.players.delete(id);
       }
       room.phase = "lobby";
       room.day = 0;
       room.winner = null;
+      room.subPhase = null;
+      room.timeLeft = 0;
       room.votes = new Map();
       room.attacks = new Map();
       room.divines = new Map();
