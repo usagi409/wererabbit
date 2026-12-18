@@ -19,6 +19,8 @@ const send = (ws, obj) => { if (ws && ws.readyState === ws.OPEN) ws.send(JSON.st
 const sendTo = (p, obj) => send(p.ws, obj);
 const alivePlayers = (room) => [...room.players.values()].filter(p => p.alive);
 const aliveWolves = (room) => alivePlayers(room).filter(p => p.role === "werewolf");
+const maxWolvesFor = (n) => Math.max(1, Math.floor((n - 1) / 2));
+const autoWolvesFor = (n) => Math.max(1, Math.floor(n / 4));
 
 function makeCode() {
   while (true) {
@@ -44,6 +46,9 @@ function playerView(room, p) {
     hostId: room.hostId,
     you: p.id,
     role: p.role,
+    settings: { ...room.settings },
+    maxWolves: maxWolvesFor(room.players.size),
+    autoWolves: autoWolvesFor(room.players.size),
     teammates: p.role === "werewolf"
       ? [...room.players.values()].filter(q => q.role === "werewolf").map(q => q.id)
       : null,
@@ -82,23 +87,37 @@ function joinRoom(room, ws, name) {
 function startGame(room) {
   const players = [...room.players.values()];
   const n = players.length;
-  const wolfCount = Math.max(1, Math.floor(n / 4));
+
+  let wolfCount = room.settings.wolfCount > 0 ? room.settings.wolfCount : autoWolvesFor(n);
+  const maxW = maxWolvesFor(n);
+  if (wolfCount > maxW) {
+    wolfCount = maxW;
+    system(room, `人狼数が上限を超えていたため ${maxW} に調整しました`);
+  }
+  const hasSeer = room.settings.hasSeer;
+
   const roles = [];
   for (let i = 0; i < wolfCount; i++) roles.push("werewolf");
-  roles.push("seer");
+  if (hasSeer) roles.push("seer");
   while (roles.length < n) roles.push("villager");
   for (let i = roles.length - 1; i > 0; i--) {
     const j = randomInt(0, i + 1);
     [roles[i], roles[j]] = [roles[j], roles[i]];
   }
   players.forEach((p, i) => { p.role = roles[i]; p.alive = true; p.revealed = false; });
+
   room.votes = new Map();
   room.attacks = new Map();
   room.divines = new Map();
   room.divineResults = new Map();
   room.day = 1;
   room.phase = "night";
-  system(room, "ゲーム開始！ 第1夜。人狼は襲撃先を、占い師は占い先を選んでください。");
+
+  const villagerCount = n - wolfCount - (hasSeer ? 1 : 0);
+  system(room, `ゲーム開始！ 構成: 人狼${wolfCount} / 占い師${hasSeer ? 1 : 0} / 村人${villagerCount}`);
+  system(room, room.settings.firstNightAttack
+    ? "第1夜。人狼は襲撃先を、占い師は占い先を選んでください。"
+    : "第1夜。初日噛みなしの設定です。占い師は占い先を選んでください。");
   broadcastState(room);
 }
 
@@ -124,13 +143,17 @@ function endIfWin(room) {
 
 function resolveNightIfReady(room) {
   if (room.phase !== "night") return;
+
+  const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
   const wolves = aliveWolves(room);
-  if (!wolves.every(w => room.attacks.has(w.id))) return;
+  const wolvesReady = firstNightNoAttack || wolves.every(w => room.attacks.has(w.id));
+  if (!wolvesReady) return;
+
   const seer = alivePlayers(room).find(p => p.role === "seer");
   if (seer && !room.divines.has(seer.id)) return;
 
   let targetId = null;
-  if (wolves.length) {
+  if (!firstNightNoAttack && wolves.length) {
     const counts = new Map();
     for (const w of wolves) {
       const t = room.attacks.get(w.id);
@@ -198,7 +221,9 @@ function resolveVoteIfReady(room) {
   room.votes = new Map();
   room.attacks = new Map();
   room.divines = new Map();
-  system(room, `第${room.day}夜。人狼は襲撃先を、占い師は占い先を選んでください。`);
+  system(room, room.settings.firstNightAttack || room.day > 1
+    ? `第${room.day}夜。人狼は襲撃先を、占い師は占い先を選んでください。`
+    : `第${room.day}夜。人狼は襲撃先を、占い師は占い先を選んでください。`);
   broadcastState(room);
 }
 
@@ -218,6 +243,9 @@ function vote(room, p, targetId) {
 function nightAction(room, p, kind, targetId) {
   if (room.phase !== "night" || !p.alive) return;
   if (kind === "attack" && p.role !== "werewolf") return;
+  if (kind === "attack" && room.day === 1 && !room.settings.firstNightAttack) {
+    return sendTo(p, { type: "error", message: "初日噛みなしの設定です" });
+  }
   if (kind === "divine" && p.role !== "seer") return;
   const target = room.players.get(targetId);
   if (!target || !target.alive || target.id === p.id) return;
@@ -283,6 +311,7 @@ wss.on("connection", (ws) => {
       const code = makeCode();
       const r = {
         code, hostId: ws.id, phase: "lobby", day: 0, winner: null,
+        settings: { firstNightAttack: true, hasSeer: true, wolfCount: 0 },
         players: new Map(), votes: new Map(), attacks: new Map(),
         divines: new Map(), divineResults: new Map(),
       };
@@ -305,11 +334,24 @@ wss.on("connection", (ws) => {
 
     if (!me) return;
 
+    if (msg.type === "settings") {
+      if (room.phase !== "lobby" || room.hostId !== ws.id) return;
+      const s = room.settings;
+      if (typeof msg.firstNightAttack === "boolean") s.firstNightAttack = msg.firstNightAttack;
+      if (typeof msg.hasSeer === "boolean") s.hasSeer = msg.hasSeer;
+      if (Number.isInteger(msg.wolfCount)) {
+        s.wolfCount = Math.min(Math.max(0, msg.wolfCount), maxWolvesFor(room.players.size));
+      }
+      broadcastState(room);
+      return;
+    }
+
     if (msg.type === "start") {
       if (room.phase !== "lobby") return;
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
       if (room.players.size < MIN_PLAYERS) return send(ws, { type: "error", message: `開始には${MIN_PLAYERS}人以上必要です` });
       startGame(room);
+      return;
     }
 
     if (msg.type === "chat") {
@@ -317,6 +359,7 @@ wss.on("connection", (ws) => {
       const text = String(msg.text ?? "").slice(0, 300);
       if (!text.trim()) return;
       for (const q of room.players.values()) sendTo(q, { type: "chat", name: me.name, text });
+      return;
     }
 
     if (msg.type === "vote") vote(room, me, String(msg.targetId ?? ""));
