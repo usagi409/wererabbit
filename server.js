@@ -80,7 +80,7 @@ function playerView(room, p) {
     type: "state",
     code: room.code,
     phase: room.phase,
-    subPhase: room.subPhase, // 'discuss', 'vote', or null (night/lobby)
+    subPhase: room.subPhase,
     timeLeft: room.timeLeft,
     day: room.day,
     hostId: room.hostId,
@@ -98,7 +98,8 @@ function playerView(room, p) {
       id: q.id,
       name: q.name,
       alive: q.alive,
-      role: (q.revealed || q.id === p.id) ? q.role : null,
+      // 【変更点】死亡している場合、または自分自身の場合は役職を公開
+      role: (!q.alive || q.id === p.id) ? q.role : null,
       disconnected: !q.ws,
     })),
     votesCast: alivePlayers(room).filter(q => room.votes.has(q.id)).length,
@@ -203,7 +204,7 @@ function startGame(room) {
   room.divineResults = new Map();
   room.day = 1;
   room.phase = "night";
-  room.subPhase = null; // 夜は subPhase なし
+  room.subPhase = null;
   room.timeLeft = 0;
   if (room.timerInterval) clearInterval(room.timerInterval);
   room.timerInterval = null;
@@ -227,7 +228,6 @@ function startGame(room) {
   }
   system(room, msg);
   
-  // 状態送信後に、夜処理チェックを実行（初日噛みなし＋占い師なしの場合に即座に朝へ進むため）
   broadcastState(room);
   resolveNightIfReady(room);
 }
@@ -258,15 +258,12 @@ function resolveNightIfReady(room) {
   const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
   const wolves = aliveWolves(room);
   
-  // 人狼の準備完了判定
   const wolvesReady = firstNightNoAttack || wolves.every(w => room.attacks.has(w.id));
   if (!wolvesReady) return;
 
   const seers = alivePlayers(room).filter(p => p.role === "seer");
-  // 占い師の準備完了判定（占い師がいなければ OK）
   if (seers.some(s => !room.divines.has(s.id))) return;
 
-  // ここまで来たら全員行動済み（または行動不要）なので処理実行
   let targetId = null;
   if (!firstNightNoAttack && wolves.length) {
     const counts = new Map();
@@ -282,7 +279,6 @@ function resolveNightIfReady(room) {
     if (!tie) targetId = best;
   }
 
-  // 占い結果処理
   for (const s of seers) {
     if (!room.divines.has(s.id)) continue;
     const t = room.players.get(room.divines.get(s.id));
@@ -293,11 +289,10 @@ function resolveNightIfReady(room) {
     sendTo(s, { type: "divine", name: t.name, isWolf, result });
   }
 
-  // 夜明け → 議論フェーズ開始
   room.phase = "day";
   room.subPhase = "discuss";
   room.timeLeft = room.settings.discussTime;
-  room.votes = new Map(); // リセット
+  room.votes = new Map();
   
   if (targetId) {
     const t = room.players.get(targetId);
@@ -314,7 +309,6 @@ function resolveNightIfReady(room) {
 
   system(room, `第${room.day}日。議論時間 (${room.settings.discussTime}秒) です。投票はまだできません。`);
   
-  // ここで state を送ってからタイマー開始
   broadcastState(room);
   startTimer(room);
 }
@@ -330,8 +324,6 @@ function startTimer(room) {
     }
 
     room.timeLeft--;
-    
-    // タイマー更新通知
     broadcastState(room);
 
     if (room.timeLeft <= 0) {
@@ -339,17 +331,13 @@ function startTimer(room) {
       room.timerInterval = null;
       
       if (room.subPhase === "discuss") {
-        // 議論終了 → 投票開始
         room.subPhase = "vote";
         room.timeLeft = room.settings.voteTime;
         room.votes.clear(); 
         system(room, `議論時間終了。投票時間 (${room.settings.voteTime}秒) に移ります。投票してください。`);
         broadcastState(room);
-        
-        // 投票タイマー開始
         startTimer(room);
       } else if (room.subPhase === "vote") {
-        // 投票終了 → 開票
         processVoteResult(room);
       }
     }
@@ -362,7 +350,6 @@ function processVoteResult(room) {
   const alive = alivePlayers(room);
   const counts = new Map();
   
-  // 有効票のみカウント（スキップも含む）
   for (const q of alive) {
     const t = room.votes.get(q.id);
     if (t) { 
@@ -399,7 +386,6 @@ function processVoteResult(room) {
 
   if (endIfWin(room)) return;
 
-  // 次の夜へ
   room.day += 1;
   room.phase = "night";
   room.subPhase = null;
@@ -416,12 +402,10 @@ function processVoteResult(room) {
 
   system(room, msg);
   broadcastState(room);
-  // 夜処理チェック（初日噛みなし等のケースに対応）
   resolveNightIfReady(room);
 }
 
 function vote(room, p, targetId) {
-  // 投票フェーズ以外では受け付けない
   if (room.phase !== "day" || room.subPhase !== "vote" || !p.alive) return;
   
   if (targetId === "skip") {
@@ -453,7 +437,6 @@ function nightAction(room, p, kind, targetId) {
     room.attacks.set(p.id, targetId);
   }
   broadcastState(room);
-  // 行動後に完了チェック
   resolveNightIfReady(room);
 }
 
@@ -657,11 +640,34 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    // 【変更点】チャット処理の分岐
     if (msg.type === "chat") {
-      if (!me.alive) return;
       const text = String(msg.text ?? "").slice(0, 300);
       if (!text.trim()) return;
-      for (const q of room.players.values()) sendTo(q, { type: "chat", name: me.name, text });
+      
+      const isGhost = !me.alive; // 送信者が幽霊かどうか
+      
+      // 配信対象の決定
+      const targets = [];
+      for (const q of room.players.values()) {
+        if (isGhost) {
+          // 幽霊の発言は幽霊同士だけに届く
+          if (!q.alive) targets.push(q);
+        } else {
+          // 生存者の発言は全員に届く
+          targets.push(q);
+        }
+      }
+      
+      for (const q of targets) {
+        sendTo(q, { 
+          type: "chat", 
+          name: me.name, 
+          text: text,
+          role: me.role, // 役職も送る（表示用）
+          isGhost: isGhost // フラグも送る（色分け用など）
+        });
+      }
       return;
     }
 
