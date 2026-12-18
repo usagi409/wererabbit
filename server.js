@@ -115,10 +115,23 @@ function startGame(room) {
 
   const villagerCount = n - wolfCount - (hasSeer ? 1 : 0);
   system(room, `ゲーム開始！ 構成: 人狼${wolfCount} / 占い師${hasSeer ? 1 : 0} / 村人${villagerCount}`);
-  system(room, room.settings.firstNightAttack
-    ? "第1夜。人狼は襲撃先を、占い師は占い先を選んでください。"
-    : "第1夜。初日噛みなしの設定です。占い師は占い先を選んでください。");
+
+  let msg = `第${room.day}夜。`;
+  if (room.settings.firstNightAttack) {
+    msg += "人狼は襲撃先を";
+    if (hasSeer) msg += "、占い師は占い先を";
+    msg += "選んでください。";
+  } else {
+    msg += "初日噛みなしの設定です。";
+    if (hasSeer) msg += "占い師は占い先を選んでください。";
+    else msg += "今夜は誰も行動しません。";
+  }
+  
+  system(room, msg);
   broadcastState(room);
+  
+  // ★追加: ゲーム開始直後、誰も行動しない夜なら即座に朝にする
+  resolveNightIfReady(room);
 }
 
 function checkWin(room) {
@@ -221,10 +234,18 @@ function resolveVoteIfReady(room) {
   room.votes = new Map();
   room.attacks = new Map();
   room.divines = new Map();
-  system(room, room.settings.firstNightAttack || room.day > 1
-    ? `第${room.day}夜。人狼は襲撃先を、占い師は占い先を選んでください。`
-    : `第${room.day}夜。人狼は襲撃先を、占い師は占い先を選んでください。`);
+  
+  const hasSeer = room.settings.hasSeer;
+  let msg = `第${room.day}夜。`;
+  msg += "人狼は襲撃先を";
+  if (hasSeer) msg += "、占い師は占い先を";
+  msg += "選んでください。";
+  
+  system(room, msg);
   broadcastState(room);
+  
+  // ★追加: 夜に入った直後、誰も行動しない状態なら即座に朝にする
+  resolveNightIfReady(room);
 }
 
 function vote(room, p, targetId) {
