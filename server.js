@@ -126,11 +126,8 @@ function startGame(room) {
     if (hasSeer) msg += "占い師は占い先を選んでください。";
     else msg += "今夜は誰も行動しません。";
   }
-  
   system(room, msg);
   broadcastState(room);
-  
-  // ★追加: ゲーム開始直後、誰も行動しない夜なら即座に朝にする
   resolveNightIfReady(room);
 }
 
@@ -234,17 +231,15 @@ function resolveVoteIfReady(room) {
   room.votes = new Map();
   room.attacks = new Map();
   room.divines = new Map();
-  
+
   const hasSeer = room.settings.hasSeer;
   let msg = `第${room.day}夜。`;
   msg += "人狼は襲撃先を";
   if (hasSeer) msg += "、占い師は占い先を";
   msg += "選んでください。";
-  
+
   system(room, msg);
   broadcastState(room);
-  
-  // ★追加: 夜に入った直後、誰も行動しない状態なら即座に朝にする
   resolveNightIfReady(room);
 }
 
@@ -372,6 +367,31 @@ wss.on("connection", (ws) => {
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
       if (room.players.size < MIN_PLAYERS) return send(ws, { type: "error", message: `開始には${MIN_PLAYERS}人以上必要です` });
       startGame(room);
+      return;
+    }
+
+    if (msg.type === "reset") {
+      if (room.phase !== "end") return;
+      if (room.hostId !== ws.id) {
+        return send(ws, { type: "error", message: "ロビーに戻せるのはホストだけです" });
+      }
+      for (const [id, p] of [...room.players]) {
+        if (!p.ws) room.players.delete(id);
+      }
+      room.phase = "lobby";
+      room.day = 0;
+      room.winner = null;
+      room.votes = new Map();
+      room.attacks = new Map();
+      room.divines = new Map();
+      room.divineResults = new Map();
+      for (const p of room.players.values()) {
+        p.alive = true;
+        p.role = null;
+        p.revealed = false;
+      }
+      system(room, "ロビーに戻りました。設定を確認して再開始できます。");
+      broadcastState(room);
       return;
     }
 
