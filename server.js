@@ -16,6 +16,18 @@ const FACTION_ROLES = {
 const FACTION_TITLES = { wolf: "人狼陣営", third: "第三陣営", villager: "村人陣営" };
 
 const httpServer = createServer((req, res) => {
+  // 【追加】CORSヘッダーの設定
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  
+  // OPTIONSリクエスト（プリフライト）への対応
+  if (req.method === 'OPTIONS') {
+    res.writeHead(200);
+    res.end();
+    return;
+  }
+  
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("werewolf server\n");
 });
@@ -650,7 +662,7 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 【最重要修正】チャット処理：受信者が生存者なら役職を送らない
+    // 【重要】チャット処理：受信者が生存者なら役職を送らない
     if (msg.type === "chat") {
       const text = String(msg.text ?? "").slice(0, 300);
       if (!text.trim()) return;
