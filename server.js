@@ -98,7 +98,7 @@ function playerView(room, p) {
       id: q.id,
       name: q.name,
       alive: q.alive,
-      // 【修正点】自分自身か、死亡している人（幽霊視点）のみ役職を公開
+      // 【再修正】自分自身か、死亡している人のみ役職を公開
       // 生存者は自分の役職しか見えない
       role: (q.id === p.id || !p.alive) ? q.role : null,
       disconnected: !q.ws,
@@ -407,7 +407,6 @@ function processVoteResult(room) {
 }
 
 function vote(room, p, targetId) {
-  // 【修正点】投票フェーズ以外でも受け付ける（ただし処理はフェーズ依存）
   if (room.phase !== "day" || room.subPhase !== "vote" || !p.alive) return;
   
   if (targetId === "skip") {
@@ -420,14 +419,12 @@ function vote(room, p, targetId) {
   
   broadcastState(room);
   
-  // 【修正点】全員投票済みなら即座に結果処理
   const aliveCount = alivePlayers(room).length;
   if (room.votes.size === aliveCount) {
     if (room.timerInterval) {
       clearInterval(room.timerInterval);
       room.timerInterval = null;
     }
-    // 少し遅延させて「全員投票完了」の感覚を出す
     setTimeout(() => processVoteResult(room), 500);
   }
 }
