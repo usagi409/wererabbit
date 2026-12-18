@@ -5,6 +5,7 @@ import { randomUUID, randomInt } from "node:crypto";
 const PORT = process.env.PORT || 10000;
 const MIN_PLAYERS = 4;
 const MAX_PLAYERS = 15;
+const MAX_ROLE_COUNT = 15;
 const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師" };
 const DIVINE_MODES = ["faction", "role", "bw"];
 
@@ -20,8 +21,6 @@ const send = (ws, obj) => { if (ws && ws.readyState === ws.OPEN) ws.send(JSON.st
 const sendTo = (p, obj) => send(p.ws, obj);
 const alivePlayers = (room) => [...room.players.values()].filter(p => p.alive);
 const aliveWolves = (room) => alivePlayers(room).filter(p => p.role === "werewolf");
-const maxWolvesFor = (n) => Math.max(1, Math.floor((n - 1) / 2));
-const autoWolvesFor = (n) => Math.max(1, Math.floor(n / 4));
 
 function makeCode() {
   while (true) {
@@ -72,8 +71,6 @@ function playerView(room, p) {
     you: p.id,
     role: p.role,
     settings: JSON.parse(JSON.stringify(room.settings)),
-    maxWolves: maxWolvesFor(room.players.size),
-    autoWolves: autoWolvesFor(room.players.size),
     teammates: p.role === "werewolf"
       ? [...room.players.values()].filter(q => q.role === "werewolf").map(q => q.id)
       : null,
@@ -116,16 +113,19 @@ function startGame(room) {
   const players = [...room.players.values()];
   const n = players.length;
 
-  let wolfCount = room.settings.roles.werewolf > 0 ? room.settings.roles.werewolf : autoWolvesFor(n);
-  const maxW = maxWolvesFor(n);
-  if (wolfCount > maxW) {
-    wolfCount = maxW;
-    system(room, `人狼数が上限を超えていたため ${maxW} に調整しました`);
-  }
-  let seerCount = Math.min(Math.max(0, room.settings.roles.seer), Math.max(0, n - wolfCount));
-  if (seerCount !== room.settings.roles.seer) {
-    system(room, `占い師数を ${seerCount} に調整しました`);
-  }
+  const wSet = room.settings.roles.werewolf;
+  const sSet = room.settings.roles.seer;
+
+  const wolfAppears = wSet.count > 0 && randomInt(0, 100) < wSet.chance;
+  const seerAppears = sSet.count > 0 && randomInt(0, 100) < sSet.chance;
+
+  let wolfCount = wolfAppears ? Math.min(wSet.count, n - 1) : 0;
+  let seerCount = seerAppears ? Math.min(sSet.count, Math.max(0, n - wolfCount)) : 0;
+
+  if (wSet.count > 0 && !wolfAppears) system(room, "確率ロール失敗: 人狼は今回出現しません");
+  if (sSet.count > 0 && !seerAppears) system(room, "確率ロール失敗: 占い師は今回出現しません");
+  if (wolfAppears && wSet.count > n - 1) system(room, `人狼数が人数超過のため ${wolfCount} に調整しました`);
+  if (seerAppears && sSet.count > n - wolfCount) system(room, `占い師数が枠超過のため ${seerCount} に調整しました`);
 
   const roles = [];
   for (let i = 0; i < wolfCount; i++) roles.push("werewolf");
@@ -144,8 +144,8 @@ function startGame(room) {
   room.day = 1;
   room.phase = "night";
 
-  const villagerCount = n - wolfCount - seerCount;
-  system(room, `ゲーム開始！ 構成: 人狼${wolfCount} / 占い師${seerCount} / 村人${villagerCount}`);
+  system(room, `ゲーム開始！ 構成: 人狼${wolfCount} / 占い師${seerCount} / 村人${n - wolfCount - seerCount}`);
+  if (endIfWin(room)) return;
 
   let msg = `第${room.day}夜。`;
   if (room.settings.firstNightAttack) {
@@ -381,7 +381,10 @@ wss.on("connection", (ws) => {
           revealExecuted: false,
           revealVictim: false,
           seerResultMode: "bw",
-          roles: { werewolf: 0, seer: 1 },
+          roles: {
+            werewolf: { count: 1, chance: 100 },
+            seer: { count: 1, chance: 100 },
+          },
         },
         players: new Map(), votes: new Map(), attacks: new Map(),
         divines: new Map(), divineResults: new Map(),
@@ -436,10 +439,16 @@ wss.on("connection", (ws) => {
       if (typeof msg.revealVictim === "boolean") s.revealVictim = msg.revealVictim;
       if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
       if (Number.isInteger(msg.wolfCount)) {
-        s.roles.werewolf = Math.min(Math.max(0, msg.wolfCount), maxWolvesFor(room.players.size));
+        s.roles.werewolf.count = Math.min(Math.max(0, msg.wolfCount), MAX_ROLE_COUNT);
+      }
+      if (Number.isInteger(msg.wolfChance)) {
+        s.roles.werewolf.chance = Math.min(Math.max(0, msg.wolfChance), 100);
       }
       if (Number.isInteger(msg.seerCount)) {
-        s.roles.seer = Math.min(Math.max(0, msg.seerCount), Math.max(0, room.players.size - 1));
+        s.roles.seer.count = Math.min(Math.max(0, msg.seerCount), MAX_ROLE_COUNT);
+      }
+      if (Number.isInteger(msg.seerChance)) {
+        s.roles.seer.chance = Math.min(Math.max(0, msg.seerChance), 100);
       }
       broadcastState(room);
       return;
