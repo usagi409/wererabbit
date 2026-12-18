@@ -80,7 +80,7 @@ function playerView(room, p) {
     type: "state",
     code: room.code,
     phase: room.phase,
-    subPhase: room.subPhase, // 'discuss' or 'vote'
+    subPhase: room.subPhase, // 'discuss', 'vote', or null (night/lobby)
     timeLeft: room.timeLeft,
     day: room.day,
     hostId: room.hostId,
@@ -203,8 +203,10 @@ function startGame(room) {
   room.divineResults = new Map();
   room.day = 1;
   room.phase = "night";
-  room.subPhase = null;
+  room.subPhase = null; // 夜は subPhase なし
   room.timeLeft = 0;
+  if (room.timerInterval) clearInterval(room.timerInterval);
+  room.timerInterval = null;
 
   system(room, `ゲーム開始！ 構成: ${summarizeRoles(assigned)}`);
   
@@ -224,6 +226,8 @@ function startGame(room) {
     else msg += "今夜は誰も行動しません。";
   }
   system(room, msg);
+  
+  // 状態送信後に、夜処理チェックを実行（初日噛みなし＋占い師なしの場合に即座に朝へ進むため）
   broadcastState(room);
   resolveNightIfReady(room);
 }
@@ -253,12 +257,16 @@ function resolveNightIfReady(room) {
 
   const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
   const wolves = aliveWolves(room);
+  
+  // 人狼の準備完了判定
   const wolvesReady = firstNightNoAttack || wolves.every(w => room.attacks.has(w.id));
   if (!wolvesReady) return;
 
   const seers = alivePlayers(room).filter(p => p.role === "seer");
+  // 占い師の準備完了判定（占い師がいなければ OK）
   if (seers.some(s => !room.divines.has(s.id))) return;
 
+  // ここまで来たら全員行動済み（または行動不要）なので処理実行
   let targetId = null;
   if (!firstNightNoAttack && wolves.length) {
     const counts = new Map();
@@ -274,6 +282,7 @@ function resolveNightIfReady(room) {
     if (!tie) targetId = best;
   }
 
+  // 占い結果処理
   for (const s of seers) {
     if (!room.divines.has(s.id)) continue;
     const t = room.players.get(room.divines.get(s.id));
@@ -304,9 +313,9 @@ function resolveNightIfReady(room) {
   if (endIfWin(room)) return;
 
   system(room, `第${room.day}日。議論時間 (${room.settings.discussTime}秒) です。投票はまだできません。`);
+  
+  // ここで state を送ってからタイマー開始
   broadcastState(room);
-
-  // 議論タイマー開始
   startTimer(room);
 }
 
@@ -322,8 +331,7 @@ function startTimer(room) {
 
     room.timeLeft--;
     
-    // タイマー更新通知（毎秒全クライアントに state を送ると重いので、必要ならここだけ特別扱いするか、state で管理）
-    // ここでは簡易的に state をブロードキャスト（実装負荷によっては調整が必要）
+    // タイマー更新通知
     broadcastState(room);
 
     if (room.timeLeft <= 0) {
@@ -334,7 +342,7 @@ function startTimer(room) {
         // 議論終了 → 投票開始
         room.subPhase = "vote";
         room.timeLeft = room.settings.voteTime;
-        room.votes.clear(); // 議論中の誤投票防止のためリセット（あるいは残しても良いがリセット推奨）
+        room.votes.clear(); 
         system(room, `議論時間終了。投票時間 (${room.settings.voteTime}秒) に移ります。投票してください。`);
         broadcastState(room);
         
@@ -357,14 +365,13 @@ function processVoteResult(room) {
   // 有効票のみカウント（スキップも含む）
   for (const q of alive) {
     const t = room.votes.get(q.id);
-    if (t) { // undefined や null は無投票扱いなのでカウントしない
+    if (t) { 
       counts.set(t, (counts.get(t) ?? 0) + 1);
     }
   }
 
   let best = null, bestCount = 0, tie = false;
   
-  // 最多票を探す
   for (const [target, count] of counts) {
     if (count > bestCount) {
       best = target;
@@ -375,7 +382,6 @@ function processVoteResult(room) {
     }
   }
 
-  // 結果アナウンス
   if (best && !tie) {
     if (best === "skip") {
       system(room, `投票結果：スキップが最多票 (${bestCount}票) でした。今日は誰も処刑されません。`);
@@ -410,6 +416,7 @@ function processVoteResult(room) {
 
   system(room, msg);
   broadcastState(room);
+  // 夜処理チェック（初日噛みなし等のケースに対応）
   resolveNightIfReady(room);
 }
 
@@ -425,7 +432,6 @@ function vote(room, p, targetId) {
     room.votes.set(p.id, targetId);
   }
   broadcastState(room);
-  // 自動開票はタイマー任せなので何もしない
 }
 
 function nightAction(room, p, kind, targetId) {
@@ -447,6 +453,7 @@ function nightAction(room, p, kind, targetId) {
     room.attacks.set(p.id, targetId);
   }
   broadcastState(room);
+  // 行動後に完了チェック
   resolveNightIfReady(room);
 }
 
@@ -479,8 +486,7 @@ function processLeave(ws, kind) {
         : `${p.name} が切断しました。死亡扱いとします。`);
       if (!endIfWin(room)) {
         if (room.phase === "day") {
-           // 昼の場合、タイマーはそのまま走らせる（または即座に処理することも可能だが、ここでは放置）
-           // 投票済みの場合はそのままカウントされる（死んでも票は有効とするか無効にするかはルールによるが、ここでは有効のまま）
+           // 昼の場合はタイマー継続
         } else {
            resolveNightIfReady(room);
         }
@@ -521,8 +527,8 @@ wss.on("connection", (ws) => {
           revealExecuted: false,
           revealVictim: false,
           seerResultMode: "bw",
-          discussTime: 60, // デフォルト60秒
-          voteTime: 120,   // デフォルト120秒
+          discussTime: 60,
+          voteTime: 120,
           factionSlots: { wolf: 1, villager: 3, third: 0 }, 
           roles: {
             werewolf: { count: 1, chance: 100 },
