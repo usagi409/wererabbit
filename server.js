@@ -37,6 +37,17 @@ function system(room, text) {
   for (const p of room.players.values()) sendTo(p, { type: "system", text });
 }
 
+function reassignHostIfNeeded(room, leavingId) {
+  if (room.hostId !== leavingId) return;
+  const candidates = [...room.players.values()].filter(p => p.id !== leavingId && p.ws);
+  if (candidates.length > 0) {
+    room.hostId = candidates[randomInt(0, candidates.length)].id;
+    system(room, `${room.players.get(room.hostId).name} がホストになりました`);
+  } else {
+    room.hostId = null;
+  }
+}
+
 function playerView(room, p) {
   return {
     type: "state",
@@ -278,7 +289,7 @@ function nightAction(room, p, kind, targetId) {
   resolveNightIfReady(room);
 }
 
-function handleDisconnect(ws) {
+function processLeave(ws, kind) {
   const room = rooms.get(ws.roomCode);
   if (!room) return;
   const p = room.players.get(ws.id);
@@ -286,28 +297,39 @@ function handleDisconnect(ws) {
 
   if (room.phase === "lobby" || room.phase === "end") {
     room.players.delete(ws.id);
-    if (room.hostId === ws.id) {
-      room.hostId = [...room.players.values()][0]?.id ?? null;
+    reassignHostIfNeeded(room, ws.id);
+    if (room.players.size === 0) {
+      rooms.delete(room.code);
+    } else {
+      system(room, `${p.name} が部屋を退出しました`);
+      broadcastState(room);
     }
-    if (room.players.size === 0) { rooms.delete(room.code); return; }
-    system(room, `${p.name} が退出しました`);
+  } else {
+    p.ws = null;
+    reassignHostIfNeeded(room, ws.id);
+    if (p.alive) {
+      p.alive = false;
+      p.revealed = true;
+      room.votes.delete(p.id);
+      room.attacks.delete(p.id);
+      room.divines.delete(p.id);
+      system(room, kind === "leave"
+        ? `${p.name} が退出しました。死亡扱いとします（${ROLE_NAMES[p.role]}）。`
+        : `${p.name} が切断しました。死亡扱いとします（${ROLE_NAMES[p.role]}）。`);
+      if (!endIfWin(room)) {
+        if (room.phase === "day") resolveVoteIfReady(room);
+        else resolveNightIfReady(room);
+      }
+    }
+    const connected = [...room.players.values()].some(q => q.ws);
+    if (!connected) {
+      rooms.delete(room.code);
+      ws.roomCode = undefined;
+      return;
+    }
     broadcastState(room);
-    return;
   }
-
-  p.ws = null;
-  if (p.alive) {
-    p.alive = false;
-    p.revealed = true;
-    room.votes.delete(p.id);
-    room.attacks.delete(p.id);
-    room.divines.delete(p.id);
-    system(room, `${p.name} が切断しました。死亡扱いとします（${ROLE_NAMES[p.role]}）。`);
-    if (endIfWin(room)) return;
-    if (room.phase === "day") resolveVoteIfReady(room);
-    else resolveNightIfReady(room);
-  }
-  broadcastState(room);
+  ws.roomCode = undefined;
 }
 
 wss.on("connection", (ws) => {
@@ -348,7 +370,29 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (msg.type === "leave") {
+      if (!room) return;
+      processLeave(ws, "leave");
+      send(ws, { type: "left" });
+      return;
+    }
+
     if (!me) return;
+
+    if (msg.type === "transferHost") {
+      if (room.hostId !== ws.id) {
+        return send(ws, { type: "error", message: "ホストのみが譲渡できます" });
+      }
+      const target = room.players.get(String(msg.targetId ?? ""));
+      if (!target || target.id === ws.id) return;
+      if (!target.ws) {
+        return send(ws, { type: "error", message: "切断中のプレイヤーには譲渡できません" });
+      }
+      room.hostId = target.id;
+      system(room, `${target.name} がホストになりました`);
+      broadcastState(room);
+      return;
+    }
 
     if (msg.type === "settings") {
       if (room.phase !== "lobby" || room.hostId !== ws.id) return;
@@ -408,7 +452,7 @@ wss.on("connection", (ws) => {
     if (msg.type === "divine") nightAction(room, me, "divine", String(msg.targetId ?? ""));
   });
 
-  ws.on("close", () => handleDisconnect(ws));
+  ws.on("close", () => processLeave(ws, "disconnect"));
 });
 
 httpServer.listen(PORT, () => console.log("listening on", PORT));
