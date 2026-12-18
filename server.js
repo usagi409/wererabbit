@@ -6,8 +6,16 @@ const PORT = process.env.PORT || 10000;
 const MIN_PLAYERS = 4;
 const MAX_PLAYERS = 15;
 const MAX_ROLE_COUNT = 15;
-const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師" };
+const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師", none: "無職" };
 const DIVINE_MODES = ["faction", "role", "bw"];
+
+/* 実装済み役職の陣営マップ（役職を増やすときはここにも足す） */
+const FACTION_ROLES = {
+  wolf: ["werewolf"],
+  third: [],
+  villager: ["villager", "seer"],
+};
+const FACTION_TITLES = { wolf: "人狼陣営", third: "第三陣営", villager: "村人陣営" };
 
 const httpServer = createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -33,6 +41,14 @@ function cleanName(name) {
   return String(name ?? "").trim().slice(0, 20);
 }
 
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = randomInt(0, i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 function system(room, text) {
   for (const p of room.players.values()) sendTo(p, { type: "system", text });
 }
@@ -40,6 +56,7 @@ function system(room, text) {
 function factionOf(role) {
   if (role === "werewolf") return "人狼陣営";
   if (role === "villager" || role === "seer") return "村人陣営";
+  if (role === "none") return "村人陣営";
   return "第三陣営";
 }
 
@@ -109,33 +126,52 @@ function joinRoom(room, ws, name) {
   broadcastState(room);
 }
 
+function summarizeRoles(list) {
+  const c = {};
+  for (const r of list) c[r] = (c[r] ?? 0) + 1;
+  const parts = [];
+  for (const id of ["werewolf", "seer", "villager"]) {
+    if (c[id]) parts.push(`${ROLE_NAMES[id]}${c[id]}`);
+  }
+  if (c.none) parts.push(`無職${c.none}`);
+  return parts.join(" / ");
+}
+
 function startGame(room) {
   const players = [...room.players.values()];
   const n = players.length;
 
-  const wSet = room.settings.roles.werewolf;
-  const sSet = room.settings.roles.seer;
+  const assigned = [];
+  let remaining = n;
+  const notes = [];
 
-  const wolfAppears = wSet.count > 0 && randomInt(0, 100) < wSet.chance;
-  const seerAppears = sSet.count > 0 && randomInt(0, 100) < sSet.chance;
+  for (const f of ["wolf", "third", "villager"]) {
+    const slots = Math.min(room.settings.factionSlots[f] ?? 0, remaining);
+    if (slots <= 0) continue;
 
-  let wolfCount = wolfAppears ? Math.min(wSet.count, n - 1) : 0;
-  let seerCount = seerAppears ? Math.min(sSet.count, Math.max(0, n - wolfCount)) : 0;
+    const pool = [];
+    for (const id of FACTION_ROLES[f]) {
+      const rs = room.settings.roles[id];
+      if (!rs || rs.count <= 0) continue;
+      if (randomInt(0, 100) < rs.chance) {
+        for (let i = 0; i < rs.count; i++) pool.push(id);
+      } else {
+        notes.push(`確率ロール失敗: ${ROLE_NAMES[id]} は今回出現しません`);
+      }
+    }
+    shuffle(pool);
 
-  if (wSet.count > 0 && !wolfAppears) system(room, "確率ロール失敗: 人狼は今回出現しません");
-  if (sSet.count > 0 && !seerAppears) system(room, "確率ロール失敗: 占い師は今回出現しません");
-  if (wolfAppears && wSet.count > n - 1) system(room, `人狼数が人数超過のため ${wolfCount} に調整しました`);
-  if (seerAppears && sSet.count > n - wolfCount) system(room, `占い師数が枠超過のため ${seerCount} に調整しました`);
-
-  const roles = [];
-  for (let i = 0; i < wolfCount; i++) roles.push("werewolf");
-  for (let i = 0; i < seerCount; i++) roles.push("seer");
-  while (roles.length < n) roles.push("villager");
-  for (let i = roles.length - 1; i > 0; i--) {
-    const j = randomInt(0, i + 1);
-    [roles[i], roles[j]] = [roles[j], roles[i]];
+    const taken = pool.slice(0, slots);
+    if (pool.length > slots) {
+      notes.push(`${FACTION_TITLES[f]}の枠(${slots})超過: ${pool.length - slots}件は抽選落ち（無職扱いへ）`);
+    }
+    assigned.push(...taken);
+    remaining -= taken.length;
   }
-  players.forEach((p, i) => { p.role = roles[i]; p.alive = true; p.revealed = false; });
+
+  while (assigned.length < n) assigned.push("none");
+  shuffle(assigned);
+  players.forEach((p, i) => { p.role = assigned[i]; p.alive = true; p.revealed = false; });
 
   room.votes = new Map();
   room.attacks = new Map();
@@ -144,7 +180,9 @@ function startGame(room) {
   room.day = 1;
   room.phase = "night";
 
-  system(room, `ゲーム開始！ 構成: 人狼${wolfCount} / 占い師${seerCount} / 村人${n - wolfCount - seerCount}`);
+  const seerCount = assigned.filter(r => r === "seer").length;
+  system(room, `ゲーム開始！ 構成: ${summarizeRoles(assigned)}`);
+  notes.forEach(t => system(room, t));
   if (endIfWin(room)) return;
 
   let msg = `第${room.day}夜。`;
@@ -381,9 +419,11 @@ wss.on("connection", (ws) => {
           revealExecuted: false,
           revealVictim: false,
           seerResultMode: "bw",
+          factionSlots: { wolf: 1, villager: 15, third: 0 },
           roles: {
             werewolf: { count: 1, chance: 100 },
             seer: { count: 1, chance: 100 },
+            villager: { count: 15, chance: 100 },
           },
         },
         players: new Map(), votes: new Map(), attacks: new Map(),
@@ -438,6 +478,17 @@ wss.on("connection", (ws) => {
       if (typeof msg.revealExecuted === "boolean") s.revealExecuted = msg.revealExecuted;
       if (typeof msg.revealVictim === "boolean") s.revealVictim = msg.revealVictim;
       if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
+
+      if (Number.isInteger(msg.wolfSlots)) {
+        s.factionSlots.wolf = Math.min(Math.max(0, msg.wolfSlots), MAX_PLAYERS);
+      }
+      if (Number.isInteger(msg.villagerSlots)) {
+        s.factionSlots.villager = Math.min(Math.max(0, msg.villagerSlots), MAX_PLAYERS);
+      }
+      if (Number.isInteger(msg.thirdSlots)) {
+        s.factionSlots.third = Math.min(Math.max(0, msg.thirdSlots), MAX_PLAYERS);
+      }
+
       if (Number.isInteger(msg.wolfCount)) {
         s.roles.werewolf.count = Math.min(Math.max(0, msg.wolfCount), MAX_ROLE_COUNT);
       }
@@ -449,6 +500,12 @@ wss.on("connection", (ws) => {
       }
       if (Number.isInteger(msg.seerChance)) {
         s.roles.seer.chance = Math.min(Math.max(0, msg.seerChance), 100);
+      }
+      if (Number.isInteger(msg.villagerCount)) {
+        s.roles.villager.count = Math.min(Math.max(0, msg.villagerCount), MAX_ROLE_COUNT);
+      }
+      if (Number.isInteger(msg.villagerChance)) {
+        s.roles.villager.chance = Math.min(Math.max(0, msg.villagerChance), 100);
       }
       broadcastState(room);
       return;
