@@ -6,6 +6,7 @@ const PORT = process.env.PORT || 10000;
 const MIN_PLAYERS = 4;
 const MAX_PLAYERS = 15;
 const ROLE_NAMES = { villager: "村人", werewolf: "人狼", seer: "占い師" };
+const DIVINE_MODES = ["faction", "role", "bw"];
 
 const httpServer = createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -35,6 +36,19 @@ function cleanName(name) {
 
 function system(room, text) {
   for (const p of room.players.values()) sendTo(p, { type: "system", text });
+}
+
+function factionOf(role) {
+  if (role === "werewolf") return "人狼陣営";
+  if (role === "villager" || role === "seer") return "村人陣営";
+  return "第三陣営";
+}
+
+function divineResultText(room, role) {
+  const mode = room.settings.seerResultMode;
+  if (mode === "role") return ROLE_NAMES[role] ?? role;
+  if (mode === "faction") return factionOf(role);
+  return role === "werewolf" ? "黒" : "白";
 }
 
 function reassignHostIfNeeded(room, leavingId) {
@@ -198,9 +212,10 @@ function resolveNightIfReady(room) {
     if (!room.divines.has(s.id)) continue;
     const t = room.players.get(room.divines.get(s.id));
     const isWolf = t.role === "werewolf";
+    const result = divineResultText(room, t.role);
     if (!room.divineResults.has(s.id)) room.divineResults.set(s.id, []);
-    room.divineResults.get(s.id).push({ targetId: t.id, name: t.name, isWolf });
-    sendTo(s, { type: "divine", name: t.name, isWolf });
+    room.divineResults.get(s.id).push({ targetId: t.id, name: t.name, isWolf, result });
+    sendTo(s, { type: "divine", name: t.name, isWolf, result });
   }
 
   room.phase = "day";
@@ -365,6 +380,7 @@ wss.on("connection", (ws) => {
           anonVote: true,
           revealExecuted: false,
           revealVictim: false,
+          seerResultMode: "bw",
           roles: { werewolf: 0, seer: 1 },
         },
         players: new Map(), votes: new Map(), attacks: new Map(),
@@ -418,6 +434,7 @@ wss.on("connection", (ws) => {
       if (typeof msg.anonVote === "boolean") s.anonVote = msg.anonVote;
       if (typeof msg.revealExecuted === "boolean") s.revealExecuted = msg.revealExecuted;
       if (typeof msg.revealVictim === "boolean") s.revealVictim = msg.revealVictim;
+      if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
       if (Number.isInteger(msg.wolfCount)) {
         s.roles.werewolf = Math.min(Math.max(0, msg.wolfCount), maxWolvesFor(room.players.size));
       }
