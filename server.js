@@ -157,6 +157,7 @@ const sendTo = (p, obj) => send(p.ws, obj);
 const alivePlayers = (room) => [...room.players.values()].filter((p) => p.alive);
 const aliveWolfFaction = (room) => alivePlayers(room).filter((p) => isWolfFactionRole(p.role));
 const aliveMadmen = (room) => alivePlayers(room).filter((p) => p.role === "madman");
+const aliveJackals = (room) => alivePlayers(room).filter((p) => p.role === "jackal");
 const nameIn = (room, id) => room.players.get(id)?.name ?? id;
 
 function makeCode() {
@@ -467,6 +468,7 @@ function startGame(room) {
   const wolfChatOpen =
     room.settings.wolfNightChat &&
     (assigned.some((r) => isWolfFactionRole(r)) || (madChat && assigned.includes("madman")));
+  const jackalChatOpen = room.settings.jackalNightChat && assigned.includes("jackal");
 
   let msg = `第${room.day}夜。`;
   if (room.day === 1 && !room.settings.firstNightAttack) {
@@ -474,6 +476,7 @@ function startGame(room) {
   }
   msg += nightInstruction(room, assigned);
   if (wolfChatOpen) msg += "（人狼会議チャット開放中）";
+  if (jackalChatOpen) msg += "（ジャッカル会議チャット開放中）";
 
   system(room, msg);
   broadcastState(room);
@@ -1047,10 +1050,12 @@ function processVoteResult(room) {
   const wolfChatOpen =
     room.settings.wolfNightChat &&
     (aliveWolfFaction(room).length > 0 || (madChat && aliveMadmen(room).length > 0));
+  const jackalChatOpen = room.settings.jackalNightChat && aliveJackals(room).length > 0;
 
   let msg = `第${room.day}夜。`;
   msg += nightInstruction(room, roles);
   if (wolfChatOpen) msg += "（人狼会議チャット開放中）";
+  if (jackalChatOpen) msg += "（ジャッカル会議チャット開放中）";
 
   system(room, msg);
   broadcastState(room);
@@ -1365,6 +1370,7 @@ wss.on("connection", (ws) => {
           revealExecuted: false,
           revealVictim: false,
           wolfNightChat: false,
+          jackalNightChat: false,
           madSeesWolves: false,
           wolvesSeeMad: false,
           madJoinsWolfChat: false,
@@ -1466,6 +1472,7 @@ wss.on("connection", (ws) => {
         "revealExecuted",
         "revealVictim",
         "wolfNightChat",
+        "jackalNightChat",
         "madSeesWolves",
         "wolvesSeeMad",
         "madJoinsWolfChat",
@@ -1631,31 +1638,54 @@ wss.on("connection", (ws) => {
       const isDayOrLobby = room.phase === "lobby" || room.phase === "day";
 
       if (isNight) {
-        if (!room.settings.wolfNightChat) return;
-
         const madChat = canMadJoinWolfChat(room);
         const senderWolf = me.alive && isWolfFactionRole(me.role);
         const senderMad = madChat && me.alive && me.role === "madman";
+        const senderJackal = me.alive && me.role === "jackal";
 
-        if (!senderWolf && !senderMad) return;
-
-        const recipients = [...room.players.values()].filter((q) => {
-          if (!q.alive) return true;
-          if (isWolfFactionRole(q.role)) return true;
-          if (q.role === "madman") return madChat;
-          return false;
-        });
-
-        for (const q of recipients) {
-          sendTo(q, {
-            type: "chat",
-            name: me.name,
-            text,
-            role: null,
-            isGhost: false,
-            isWolfNight: true,
+        if ((senderWolf || senderMad) && room.settings.wolfNightChat) {
+          const recipients = [...room.players.values()].filter((q) => {
+            if (!q.alive) return true;
+            if (isWolfFactionRole(q.role)) return true;
+            if (q.role === "madman") return madChat;
+            return false;
           });
+
+          for (const q of recipients) {
+            sendTo(q, {
+              type: "chat",
+              name: me.name,
+              text,
+              role: null,
+              isGhost: false,
+              isWolfNight: true,
+              isJackalNight: false,
+            });
+          }
+          return;
         }
+
+        if (senderJackal && room.settings.jackalNightChat) {
+          const recipients = [...room.players.values()].filter((q) => {
+            if (!q.alive) return true;
+            if (q.role === "jackal") return true;
+            return false;
+          });
+
+          for (const q of recipients) {
+            sendTo(q, {
+              type: "chat",
+              name: me.name,
+              text,
+              role: null,
+              isGhost: false,
+              isWolfNight: false,
+              isJackalNight: true,
+            });
+          }
+          return;
+        }
+
         return;
       }
 
@@ -1676,6 +1706,7 @@ wss.on("connection", (ws) => {
           role: roleToSend,
           isGhost: senderIsGhost,
           isWolfNight: false,
+          isJackalNight: false,
         });
       }
       return;
