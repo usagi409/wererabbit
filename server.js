@@ -16,12 +16,11 @@ const FACTION_ROLES = {
 const FACTION_TITLES = { wolf: "人狼陣営", third: "第三陣営", villager: "村人陣営" };
 
 const httpServer = createServer((req, res) => {
-  // 【追加】CORSヘッダーの設定
+  // CORSヘッダー設定
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   
-  // OPTIONSリクエスト（プリフライト）への対応
   if (req.method === 'OPTIONS') {
     res.writeHead(200);
     res.end();
@@ -110,7 +109,6 @@ function playerView(room, p) {
       id: q.id,
       name: q.name,
       alive: q.alive,
-      // 自分自身か、死亡している人のみ役職を公開
       role: (q.id === p.id || !p.alive) ? q.role : null,
       disconnected: !q.ws,
     })),
@@ -258,8 +256,34 @@ function endIfWin(room) {
   if (!w) return false;
   room.phase = "end";
   room.winner = w;
+  
+  // 全員役職公開
   for (const p of room.players.values()) p.revealed = true;
-  system(room, w === "village" ? "🎉 村陣営の勝利！" : "🐺 人狼陣営の勝利！");
+  
+  const winTitle = w === "village" ? "🎉 村陣営の勝利！" : "🐺 人狼陣営の勝利！";
+  system(room, winTitle);
+
+  // 【新規】結果レポートをチャットとして送信
+  const reportLines = [];
+  reportLines.push(`【試合結果】${winTitle}`);
+  reportLines.push("--------------------");
+  
+  // 全プレイヤーの役職リスト
+  const sortedPlayers = [...room.players.values()].sort((a, b) => a.name.localeCompare(b.name));
+  for (const p of sortedPlayers) {
+    const roleName = ROLE_NAMES[p.role] || p.role;
+    const status = p.alive ? "生存" : "死亡";
+    reportLines.push(`${p.name}: ${roleName} (${status})`);
+  }
+  
+  // レポートメッセージを送信（type: 'report' とし、テキストを改行区切りで送る）
+  for (const p of room.players.values()) {
+    sendTo(p, { 
+      type: "report", 
+      text: reportLines.join("\n") 
+    });
+  }
+
   broadcastState(room);
   return true;
 }
@@ -662,30 +686,20 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 【重要】チャット処理：受信者が生存者なら役職を送らない
     if (msg.type === "chat") {
       const text = String(msg.text ?? "").slice(0, 300);
       if (!text.trim()) return;
       
-      const senderIsGhost = !me.alive; // 送信者が幽霊かどうか
+      const senderIsGhost = !me.alive;
       
-      // 各プレイヤーごとに配信内容を制御
       for (const q of room.players.values()) {
-        const receiverIsGhost = !q.alive; // 受信者が幽霊かどうか
-        
-        // 幽霊同士のチャット：幽霊のみが見られる
+        const receiverIsGhost = !q.alive;
         if (senderIsGhost && !receiverIsGhost) continue; 
         
-        // 生存者のチャット：全員が見られるが、役職は非表示
-        // 幽霊のチャット：幽霊のみが見られ、役職は表示
-        
         let roleToSend = null;
-        
-        // 【重要】受信者が幽霊の場合のみ、送信者の役職を送る
         if (receiverIsGhost) {
           roleToSend = me.role;
         }
-        // 受信者が生存者の場合、roleToSend は null のまま（役職非表示）
 
         sendTo(q, { 
           type: "chat", 
