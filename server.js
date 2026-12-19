@@ -59,6 +59,7 @@ const send = (ws, obj) => { if (ws && ws.readyState === ws.OPEN) ws.send(JSON.st
 const sendTo = (p, obj) => send(p.ws, obj);
 const alivePlayers = (room) => [...room.players.values()].filter(p => p.alive);
 const aliveWolves = (room) => alivePlayers(room).filter(p => p.role === "werewolf");
+const aliveMadmen = (room) => alivePlayers(room).filter(p => p.role === "madman");
 const nameIn = (room, id) => room.players.get(id)?.name ?? id;
 
 function makeCode() {
@@ -82,7 +83,7 @@ function divineResultText(room, role) {
   const mode = room.settings.seerResultMode;
   if (mode === "role") return ROLE_NAMES[role] ?? role;
   if (mode === "faction") return factionTitle(factionOf(role));
-  return role === "werewolf" ? "黒" : "白";   // 狂人は werewolf じゃない → 白
+  return role === "werewolf" ? "黒" : "白";
 }
 function reassignHostIfNeeded(room, leavingId) {
   if (room.hostId !== leavingId) return;
@@ -95,18 +96,32 @@ function reassignHostIfNeeded(room, leavingId) {
   }
 }
 
-// ===== 仲間欄の計算（狂人追加・self-exclude 含む）=====
+// 狂人が人狼会議に参加できるのは、相互認知が両方ONのときだけ
+function canMadJoinWolfChat(room) {
+  return !!(
+    room.settings.madJoinsWolfChat &&
+    room.settings.madSeesWolves &&
+    room.settings.wolvesSeeMad
+  );
+}
+
+// ===== 仲間欄の計算 =====
 function teammatesFor(room, p) {
   const all = [...room.players.values()];
+
   if (p.role === "werewolf") {
     const ids = all.filter(q => q.role === "werewolf" && q.id !== p.id).map(q => q.id);
-    if (room.settings.wolvesSeeMad) ids.push(...all.filter(q => q.role === "madman").map(q => q.id));
+    if (room.settings.wolvesSeeMad) {
+      ids.push(...all.filter(q => q.role === "madman").map(q => q.id));
+    }
     return ids.length ? ids : null;
   }
+
   if (p.role === "madman" && room.settings.madSeesWolves) {
     const ids = all.filter(q => q.role === "werewolf").map(q => q.id);
     return ids.length ? ids : null;
   }
+
   return null;
 }
 
@@ -155,7 +170,7 @@ function summarizeRoles(list) {
   return parts.join(" / ");
 }
 
-// ===== 抽選（count=絶対人数 / 役職単位確率 / 枠超過切り捨て / 余りはbase埋め / 未実装遮断）=====
+// ===== 抽選 =====
 function startGame(room) {
   const players = [...room.players.values()];
   const n = players.length;
@@ -202,6 +217,11 @@ function startGame(room) {
   if (endIfWin(room)) return;
 
   const seerCount = assigned.filter(r => r === "seer").length;
+  const madChat = canMadJoinWolfChat(room);
+  const wolfChatOpen = room.settings.wolfNightChat && (
+    assigned.includes("werewolf") || (madChat && assigned.includes("madman"))
+  );
+
   let msg = `第${room.day}夜。`;
   if (room.settings.firstNightAttack) {
     msg += "人狼は襲撃先を";
@@ -212,19 +232,19 @@ function startGame(room) {
     if (seerCount > 0) msg += "占い師は占い先を選んでください。";
     else msg += "今夜は誰も行動しません。";
   }
-  if (room.settings.wolfNightChat && assigned.includes("werewolf")) msg += "（人狼会議チャット開放中）";
+  if (wolfChatOpen) msg += "（人狼会議チャット開放中）";
   system(room, msg);
   broadcastState(room);
   resolveNightIfReady(room);
 }
 
-// ===== 勝利条件（狂人は faction=villager なので others にカウントされる＝人狼1狂人1村人1で人狼は勝たない）=====
+// ===== 勝利条件 =====
 function checkWin(room) {
   const alive = alivePlayers(room);
   const wolves = alive.filter(p => p.role === "werewolf").length;
-  const others = alive.length - wolves;   // 狂人・村人・占い師・第三陣営・無職 すべて here
+  const others = alive.length - wolves; // 狂人はここに含まれる
   if (wolves === 0) return "village";
-  if (wolves >= others) return "werewolf"; // 狂人が生き残っていても人狼が上回れば人狼勝利＝狂人も勝ち
+  if (wolves >= others) return "werewolf";
   return null;
 }
 
@@ -257,7 +277,7 @@ function recordDeath(room, p, when, cause) {
   room.deathLog.push({ day: room.day, when, name: p.name, role: p.role, cause });
 }
 
-// ===== 夜の解決（レジストリ駆動・順序固定：護衛→襲撃→占い→朝）=====
+// ===== 夜の解決 =====
 function resolveNightIfReady(room) {
   if (room.phase !== "night") return;
   const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
@@ -279,7 +299,9 @@ function resolveNightIfReady(room) {
 
   const protectedIds = new Set();
   for (const p of alive) {
-    if (ROLE_DEFS[p.role]?.night === "protect" && room.protects.has(p.id)) protectedIds.add(room.protects.get(p.id));
+    if (ROLE_DEFS[p.role]?.night === "protect" && room.protects.has(p.id)) {
+      protectedIds.add(room.protects.get(p.id));
+    }
   }
 
   let killedId = null;
@@ -381,11 +403,16 @@ function processVoteResult(room) {
   room.divines = new Map(); room.protects = new Map();
 
   const seerCount = alivePlayers(room).filter(p => p.role === "seer").length;
+  const madChat = canMadJoinWolfChat(room);
+  const wolfChatOpen = room.settings.wolfNightChat && (
+    aliveWolves(room).length > 0 || (madChat && aliveMadmen(room).length > 0)
+  );
+
   let msg = `第${room.day}夜。`;
   msg += "人狼は襲撃先を";
   if (seerCount > 0) msg += "、占い師は占い先を";
   msg += "選んでください。";
-  if (room.settings.wolfNightChat && aliveWolves(room).length > 0) msg += "（人狼会議チャット開放中）";
+  if (wolfChatOpen) msg += "（人狼会議チャット開放中）";
   system(room, msg);
   broadcastState(room);
   resolveNightIfReady(room);
@@ -408,7 +435,7 @@ function vote(room, p, targetId) {
   }
 }
 
-// ===== 夜の行動（レジストリ駆動）=====
+// ===== 夜の行動 =====
 function nightAction(room, p, kind, targetId) {
   if (room.phase !== "night" || !p.alive) return;
   const def = ROLE_DEFS[p.role];
@@ -493,13 +520,14 @@ wss.on("connection", (ws) => {
         settings: {
           firstNightAttack: true, anonVote: true, revealExecuted: false, revealVictim: false,
           wolfNightChat: false,
-          madSeesWolves: false,   // 狂人は人狼を知ることができる
-          wolvesSeeMad: false,    // 人狼は狂人を知ることができる
+          madSeesWolves: false,
+          wolvesSeeMad: false,
+          madJoinsWolfChat: false,
           seerResultMode: "bw", discussTime: 60, voteTime: 120,
           factionSlots: { wolf: 1, villager: 3, third: 0 },
           roles: {
             werewolf: { count: 1, chance: 100 }, seer: { count: 1, chance: 100 },
-            madman: { count: 1, chance: 100 },   // 狂人を実装したのでデフォルト1人に
+            madman: { count: 1, chance: 100 },
             hunter: { count: 0, chance: 0 },
             medium: { count: 0, chance: 0 }, knight: { count: 0, chance: 0 },
             wolfboy: { count: 0, chance: 0 }, bigwolf: { count: 0, chance: 0 },
@@ -554,20 +582,37 @@ wss.on("connection", (ws) => {
     if (msg.type === "settings") {
       if (room.phase !== "lobby" || room.hostId !== ws.id) return;
       const s = room.settings;
-      const boolKeys = ["firstNightAttack","anonVote","revealExecuted","revealVictim","wolfNightChat","madSeesWolves","wolvesSeeMad"];
+      const boolKeys = [
+        "firstNightAttack","anonVote","revealExecuted","revealVictim","wolfNightChat",
+        "madSeesWolves","wolvesSeeMad","madJoinsWolfChat"
+      ];
       for (const k of boolKeys) if (typeof msg[k] === "boolean") s[k] = msg[k];
+
+      // 相互認知が揃っていないなら、狂人の会議参加は常に無効化
+      if (!(s.madSeesWolves && s.wolvesSeeMad)) {
+        s.madJoinsWolfChat = false;
+      }
+
       if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
       if (Number.isInteger(msg.discussTime)) s.discussTime = Math.min(Math.max(0, msg.discussTime), 120);
       if (Number.isInteger(msg.voteTime)) s.voteTime = Math.min(Math.max(0, msg.voteTime), 300);
       if (Number.isInteger(msg.wolfSlots)) s.factionSlots.wolf = Math.min(Math.max(0, msg.wolfSlots), MAX_PLAYERS);
       if (Number.isInteger(msg.villagerSlots)) s.factionSlots.villager = Math.min(Math.max(0, msg.villagerSlots), MAX_PLAYERS);
       if (Number.isInteger(msg.thirdSlots)) s.factionSlots.third = Math.min(Math.max(0, msg.thirdSlots), MAX_PLAYERS);
-      const roleMap = { wolfCount:"werewolf", wolfChance:"werewolf", seerCount:"seer", seerChance:"seer",
-        madmanCount:"madman", madmanChance:"madman", hunterCount:"hunter", hunterChance:"hunter",
-        mediumCount:"medium", mediumChance:"medium", knightCount:"knight", knightChance:"knight",
-        wolfboyCount:"wolfboy", wolfboyChance:"wolfboy", bigwolfCount:"bigwolf", bigwolfChance:"bigwolf",
-        foxCount:"fox", foxChance:"fox", loversCount:"lovers", loversChance:"lovers",
-        jackalCount:"jackal", jackalChance:"jackal", villagerCount:"villager", villagerChance:"villager" };
+      const roleMap = {
+        wolfCount:"werewolf", wolfChance:"werewolf",
+        seerCount:"seer", seerChance:"seer",
+        madmanCount:"madman", madmanChance:"madman",
+        hunterCount:"hunter", hunterChance:"hunter",
+        mediumCount:"medium", mediumChance:"medium",
+        knightCount:"knight", knightChance:"knight",
+        wolfboyCount:"wolfboy", wolfboyChance:"wolfboy",
+        bigwolfCount:"bigwolf", bigwolfChance:"bigwolf",
+        foxCount:"fox", foxChance:"fox",
+        loversCount:"lovers", loversChance:"lovers",
+        jackalCount:"jackal", jackalChance:"jackal",
+        villagerCount:"villager", villagerChance:"villager"
+      };
       for (const [mk, rid] of Object.entries(roleMap)) {
         if (!Number.isInteger(msg[mk])) continue;
         if (!s.roles[rid]) s.roles[rid] = { count: 0, chance: 0 };
@@ -619,23 +664,55 @@ wss.on("connection", (ws) => {
     if (msg.type === "chat") {
       const text = String(msg.text ?? "").slice(0, 300);
       if (!text.trim()) return;
+
       const isNight = room.phase === "night";
       const isDayOrLobby = room.phase === "lobby" || room.phase === "day";
+
       if (isNight) {
         if (!room.settings.wolfNightChat) return;
-        if (me.role !== "werewolf" || !me.alive) return;
-        const recipients = [...room.players.values()].filter(q => (q.alive && q.role === "werewolf") || !q.alive);
-        for (const q of recipients) sendTo(q, { type: "chat", name: me.name, text, role: null, isGhost: false, isWolfNight: true });
+
+        const madChat = canMadJoinWolfChat(room);
+        const senderWolf = me.role === "werewolf" && me.alive;
+        const senderMad = madChat && me.role === "madman" && me.alive;
+
+        if (!senderWolf && !senderMad) return;
+
+        const recipients = [...room.players.values()].filter(q => {
+          if (!q.alive) return true; // 幽霊は見るだけ可
+          if (q.role === "werewolf") return true;
+          if (q.role === "madman") return madChat;
+          return false;
+        });
+
+        for (const q of recipients) {
+          sendTo(q, {
+            type: "chat",
+            name: me.name,
+            text,
+            role: null,
+            isGhost: false,
+            isWolfNight: true,
+          });
+        }
         return;
       }
+
       if (!isDayOrLobby) return;
+
       const senderIsGhost = !me.alive;
       for (const q of room.players.values()) {
         const receiverIsGhost = !q.alive;
         if (senderIsGhost && !receiverIsGhost) continue;
         let roleToSend = null;
         if (receiverIsGhost) roleToSend = me.role;
-        sendTo(q, { type: "chat", name: me.name, text, role: roleToSend, isGhost: senderIsGhost, isWolfNight: false });
+        sendTo(q, {
+          type: "chat",
+          name: me.name,
+          text,
+          role: roleToSend,
+          isGhost: senderIsGhost,
+          isWolfNight: false,
+        });
       }
       return;
     }
