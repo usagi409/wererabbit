@@ -11,9 +11,7 @@ const DISCONNECT_GRACE = 30000; // 切断後30秒は猶予（再接続可能）
 
 const DIVINE_MODES = ["faction", "role", "bw"];
 
-// ===== 役職レジストリ（ここが土台） =====
-// night: "wolf-attack"(共有標印+同意) | "divine" | "protect" | "kill-once" | null
-// implemented: false は抽選プールに入らない（未実装遮断）
+// ===== 役職レジストリ（土台）=====
 const ROLE_DEFS = {
   werewolf: { name:"人狼", faction:"wolf", implemented:true, night:"wolf-attack",
     desc:"毎夜、仲間と相談して1人を襲撃する。人狼数が村人以上になれば勝利。" },
@@ -97,6 +95,7 @@ function reassignHostIfNeeded(room, leavingId) {
     room.hostId = null;
   }
 }
+function clearGrace(p) { if (p && p.graceTimer) { clearTimeout(p.graceTimer); p.graceTimer = null; } }
 
 function playerView(room, p) {
   const isWolf = p.role === "werewolf";
@@ -129,7 +128,7 @@ function broadcastState(room) { for (const p of room.players.values()) sendTo(p,
 
 function joinRoom(room, ws, name) {
   const p = { ws, id: ws.id, name, alive: true, role: null, revealed: false,
-              token: randomUUID(), disconnectedAt: null, roleState: {} };
+              token: randomUUID(), graceTimer: null, roleState: {} };
   room.players.set(ws.id, p);
   ws.roomCode = room.code;
   send(ws, { type: "joined", code: room.code, you: ws.id });
@@ -142,13 +141,11 @@ function summarizeRoles(list) {
   const c = {};
   for (const r of list) c[r] = (c[r] ?? 0) + 1;
   const parts = [];
-  for (const [id, def] of Object.entries(ROLE_DEFS)) {
-    if (c[id]) parts.push(`${def.name}${c[id]}`);
-  }
+  for (const [id, def] of Object.entries(ROLE_DEFS)) if (c[id]) parts.push(`${def.name}${c[id]}`);
   return parts.join(" / ");
 }
 
-// ===== 抽選（新仕様：count=絶対人数、役職単位確率、枠超過は切り捨て、余りはbase埋め） =====
+// ===== 抽選（count=絶対人数 / 役職単位確率 / 枠超過切り捨て / 余りはbase埋め / 未実装遮断）=====
 function startGame(room) {
   const players = [...room.players.values()];
   const n = players.length;
@@ -166,21 +163,22 @@ function startGame(room) {
     const pool = [];
     for (const [id, def] of Object.entries(ROLE_DEFS)) {
       if (def.faction !== f) continue;
-      if (id === "villager" || id === "none") continue;     // base は埋め専用
-      if (!def.implemented) continue;                        // 未実装遮断
+      if (id === "villager" || id === "none") continue;
+      if (!def.implemented) continue;
       const rs = room.settings.roles[id];
       if (!rs || rs.count <= 0) continue;
-      if (randomInt(0, 100) < rs.chance) {                  // 役職単位で採用判定
-        for (let i = 0; i < rs.count; i++) pool.push(id);    // 採用なら count 個フル
-      }
+      if (randomInt(0, 100) < rs.chance) for (let i = 0; i < rs.count; i++) pool.push(id);
     }
     shuffle(pool);
     const base = f === "wolf" ? "werewolf" : f === "villager" ? "villager" : "none";
-    while (pool.length < slots) pool.push(base);             // 余りは base（村人陣営=villager=無職相当）
-    assigned.push(...pool.slice(0, slots));                  // 枠超過は切り捨て
+    while (pool.length < slots) pool.push(base);
+    assigned.push(...pool.slice(0, slots));
   }
   shuffle(assigned);
-  players.forEach((p, i) => { p.role = assigned[i]; p.alive = true; p.revealed = false; p.roleState = {}; p.disconnectedAt = null; });
+  players.forEach((p, i) => {
+    p.role = assigned[i]; p.alive = true; p.revealed = false; p.roleState = {};
+    clearGrace(p);
+  });
 
   room.votes = new Map();
   room.wolfTarget = null; room.wolfAgreed = new Set();
@@ -211,15 +209,14 @@ function startGame(room) {
   resolveNightIfReady(room);
 }
 
-// ===== 勝利条件（陣営プロファイル化） =====
+// ===== 勝利条件（陣営プロファイル化）=====
 function checkWin(room) {
   const alive = alivePlayers(room);
   const wolves = alive.filter(p => p.role === "werewolf").length;
   const others = alive.length - wolves;
-  if (wolves === 0) return "village";                 // 村陣営
-  if (wolves >= others) return "werewolf";            // 人狼陣営
-  // 第三陣営（妖狐単独生存等）は here に追加していく
-  return null;
+  if (wolves === 0) return "village";
+  if (wolves >= others) return "werewolf";
+  return null; // 第三陣営はここに追加
 }
 
 function endIfWin(room) {
@@ -251,19 +248,17 @@ function recordDeath(room, p, when, cause) {
   room.deathLog.push({ day: room.day, when, name: p.name, role: p.role, cause });
 }
 
-// ===== 夜の解決（レジストリ駆動・順序固定） =====
-// 順序: 護衛宣言解決 → 襲撃解決(護衛衝突) → 占い解決 → 朝
+// ===== 夜の解決（レジストリ駆動・順序固定：護衛→襲撃→占い→朝）=====
 function resolveNightIfReady(room) {
   if (room.phase !== "night") return;
   const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
   const alive = alivePlayers(room);
 
-  // 各夜役職の準備判定
   for (const p of alive) {
     const kind = ROLE_DEFS[p.role]?.night;
     if (!kind) continue;
     if (kind === "wolf-attack") {
-      if (firstNightNoAttack) continue;            // 襲撃なし夜は人狼は行動不要
+      if (firstNightNoAttack) continue;
       if (room.wolfTarget == null) return;
       if (!room.wolfAgreed.has(p.id)) return;
     } else if (kind === "divine") {
@@ -271,18 +266,14 @@ function resolveNightIfReady(room) {
     } else if (kind === "protect") {
       if (!room.protects.has(p.id)) return;
     }
-    // kill-once 等は here に case を足す（未実装所以现在なし）
+    // kill-once 等は here に case を足す
   }
 
-  // 護衛解決
   const protectedIds = new Set();
   for (const p of alive) {
-    if (ROLE_DEFS[p.role]?.night === "protect" && room.protects.has(p.id)) {
-      protectedIds.add(room.protects.get(p.id));
-    }
+    if (ROLE_DEFS[p.role]?.night === "protect" && room.protects.has(p.id)) protectedIds.add(room.protects.get(p.id));
   }
 
-  // 襲撃解決
   let killedId = null;
   if (!firstNightNoAttack && room.wolfTarget != null) {
     if (protectedIds.has(room.wolfTarget)) {
@@ -292,7 +283,6 @@ function resolveNightIfReady(room) {
     }
   }
 
-  // 占い解決
   for (const p of alive) {
     if (ROLE_DEFS[p.role]?.night === "divine" && room.divines.has(p.id)) {
       const t = room.players.get(room.divines.get(p.id));
@@ -304,7 +294,6 @@ function resolveNightIfReady(room) {
     }
   }
 
-  // 朝
   room.phase = "day"; room.subPhase = "discuss";
   room.timeLeft = room.settings.discussTime;
   room.votes = new Map();
@@ -411,7 +400,7 @@ function vote(room, p, targetId) {
   }
 }
 
-// ===== 夜の行動（レジストリ駆動） =====
+// ===== 夜の行動（レジストリ駆動）=====
 function nightAction(room, p, kind, targetId) {
   if (room.phase !== "night" || !p.alive) return;
   const def = ROLE_DEFS[p.role];
@@ -420,12 +409,10 @@ function nightAction(room, p, kind, targetId) {
   if (!target || !target.alive || target.id === p.id) return;
 
   if (kind === "wolf-attack") {
-    if (room.day === 1 && !room.settings.firstNightAttack) {
-      return sendTo(p, { type: "error", message: "初日噛みなしの設定です" });
-    }
+    if (room.day === 1 && !room.settings.firstNightAttack) return sendTo(p, { type: "error", message: "初日噛みなしの設定です" });
     if (target.role === "werewolf") return sendTo(p, { type: "error", message: "人狼は襲撃できません" });
     room.wolfTarget = targetId;
-    room.wolfAgreed.clear();           // 標印変更で全員の決定を解除
+    room.wolfAgreed.clear();
     broadcastState(room); resolveNightIfReady(room); return;
   }
   if (kind === "divine") {
@@ -438,7 +425,6 @@ function nightAction(room, p, kind, targetId) {
     room.protects.set(p.id, targetId);
     broadcastState(room); resolveNightIfReady(room); return;
   }
-  // kill-once 等は here
 }
 
 function confirmWolfTarget(room, p) {
@@ -449,22 +435,23 @@ function confirmWolfTarget(room, p) {
   broadcastState(room); resolveNightIfReady(room);
 }
 
-// ===== 切断の「本処理」（grace 超過 or 明示退出で呼ぶ） =====
+// ===== 切断の「本処理」（grace 超過 or 明示退出で呼ぶ）=====
 function finalizeDisconnect(room, p, kind) {
+  clearGrace(p);
   if (room.phase === "lobby" || room.phase === "end") {
     room.players.delete(p.id);
     reassignHostIfNeeded(room, p.id);
     if (room.players.size === 0) rooms.delete(room.code);
-    else { system(room, `${p.name} が部屋を退出しました`); broadcastState(room); }
+    else { system(room, `${p.name} が退出しました`); broadcastState(room); }
   } else {
     if (p.alive) {
       p.revealed = false;
-      recordDeath(room, p, room.phase === "day" ? "日" : "夜", kind === "leave" ? "退出で死亡" : "切断で死亡");
+      recordDeath(room, p, room.phase === "day" ? "日" : "夜", kind === "leave" ? "退出で死亡" : "再接続できず死亡");
       room.votes.delete(p.id); room.wolfAgreed.delete(p.id);
       room.divines.delete(p.id); room.protects.delete(p.id);
       system(room, kind === "leave"
-        ? `${p.name} が退出しました。死亡扱いとします。`
-        : `${p.name} が切断しました。死亡扱いとします。`);
+        ? `${p.name} が退出しました。死亡扱いとします`
+        : `${p.name} が再接続せず、死亡扱いとなりました`);
       if (!endIfWin(room)) {
         if (room.phase === "day") { /* 昼はタイマー継続 */ }
         else resolveNightIfReady(room);
@@ -476,7 +463,6 @@ function finalizeDisconnect(room, p, kind) {
   }
 }
 
-// close では即死亡/退室せず、grace スタート
 wss.on("connection", (ws) => {
   ws.id = randomUUID();
   ws.isAlive = true;
@@ -496,11 +482,12 @@ wss.on("connection", (ws) => {
         for (const p of r.players.values()) {
           if (p.token === token) {
             if (p.ws && p.ws !== ws) { try { p.ws.close(); } catch {} }
-            p.ws = ws; p.disconnectedAt = null;
+            clearGrace(p);                 // 猶予をキャンセル
+            p.ws = ws;
             ws.id = p.id; ws.roomCode = r.code; ws.isAlive = true;
             send(ws, { type: "joined", code: r.code, you: p.id });
             send(ws, { type: "token", token: p.token, code: r.code });
-            system(r, `${p.name} が再接続しました`);
+            system(r, `${p.name} が再接続しました`);   // ← ご指定の文面
             broadcastState(r);
             return;
           }
@@ -604,11 +591,20 @@ wss.on("connection", (ws) => {
     if (msg.type === "start") {
       if (room.phase !== "lobby") return;
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
-      let removed = false;
-      for (const [id, p] of [...room.players]) {
-        if (!p.ws) { room.players.delete(id); removed = true; if (room.hostId === id) reassignHostIfNeeded(room, id); }
+
+      // 切断中（grace 中）のユーザーを退出判定。ご指定の2段メッセージ
+      const disconnected = [...room.players.values()].filter(p => !p.ws);
+      if (disconnected.length > 0) {
+        system(room, `再接続していないユーザーは退出判定になります`);
+        for (const p of disconnected) {
+          clearGrace(p);
+          room.players.delete(p.id);
+          if (room.hostId === p.id) reassignHostIfNeeded(room, p.id);
+          system(room, `${p.name} が退出しました`);
+        }
+        broadcastState(room);
       }
-      if (removed) broadcastState(room);
+
       if (room.players.size === 0) { rooms.delete(room.code); return; }
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
       if (room.players.size < MIN_PLAYERS) return send(ws, { type: "error", message: `開始には${MIN_PLAYERS}人以上必要です` });
@@ -626,12 +622,16 @@ wss.on("connection", (ws) => {
       if (room.phase !== "end") return;
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "ロビーに戻せるのはホストだけです" });
       if (room.timerInterval) clearInterval(room.timerInterval);
-      for (const [id, p] of [...room.players]) if (!p.ws) room.players.delete(id);
+      for (const [id, p] of [...room.players]) {
+        if (!p.ws) { clearGrace(p); room.players.delete(id); }
+      }
       room.phase = "lobby"; room.day = 0; room.winner = null; room.subPhase = null; room.timeLeft = 0;
       room.votes = new Map(); room.wolfTarget = null; room.wolfAgreed = new Set();
       room.divines = new Map(); room.protects = new Map(); room.divineResults = new Map();
       room.deathLog = []; room.voteLog = [];
-      for (const p of room.players.values()) { p.alive = true; p.role = null; p.revealed = false; p.roleState = {}; p.disconnectedAt = null; }
+      for (const p of room.players.values()) {
+        p.alive = true; p.role = null; p.revealed = false; p.roleState = {}; clearGrace(p);
+      }
       system(room, "ロビーに戻りました。設定を確認して再開始できます。");
       broadcastState(room);
       return;
@@ -668,32 +668,36 @@ wss.on("connection", (ws) => {
     if (msg.type === "confirmWolfTarget") confirmWolfTarget(room, me);
   });
 
+  // 切断：即死亡/退室せず grace スタート + フェーズ別の告知（ご指定の文面）
   ws.on("close", () => {
     const room = rooms.get(ws.roomCode);
     if (!room) return;
     const p = room.players.get(ws.id);
     if (!p) return;
+    if (p.ws !== ws) return;            // ← 修正A: 古い接続が新しい接続を壊さないガード
     p.ws = null;
-    p.disconnectedAt = Date.now();   // 即死亡/退室しない。grace スタート
+    if (room.phase === "lobby") {
+      system(room, `${p.name} が切断しました。30秒以内に再接続しなかったり、再接続までに試合が開始した場合退出扱いとなります`);
+    } else if (room.phase === "end") {
+      system(room, `${p.name} が切断しました。30秒以内に再接続しなかった場合退出扱いとなります`);
+    } else {
+      system(room, `${p.name} が切断しました。30秒以内に再接続しなかった場合、死亡扱いとなります`);
+    }
     broadcastState(room);
+    // 30秒ぴったりの grace タイマー
+    p.graceTimer = setTimeout(() => {
+      if (p.ws === null && room.players.has(p.id)) finalizeDisconnect(room, p, "disconnect");
+    }, DISCONNECT_GRACE);
     ws.roomCode = undefined;
   });
 });
 
-// ハートビート + grace 監視
+// ハートビート：ping/pong のみ（grace は per-player タイマーで管理）
 setInterval(() => {
-  const now = Date.now();
   for (const client of wss.clients) {
     if (client.isAlive === false) { if (client.readyState === 1) client.terminate(); continue; }
     client.isAlive = false;
     try { client.ping(); } catch {}
-  }
-  for (const room of rooms.values()) {
-    for (const p of [...room.players.values()]) {
-      if (!p.ws && p.disconnectedAt && now - p.disconnectedAt > DISCONNECT_GRACE) {
-        finalizeDisconnect(room, p, "disconnect");
-      }
-    }
   }
 }, HEARTBEAT_INTERVAL);
 
