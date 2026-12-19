@@ -237,6 +237,9 @@ function startGame(room) {
     if (seerCount > 0) msg += "占い師は占い先を選んでください。";
     else msg += "今夜は誰も行動しません。";
   }
+  if (room.settings.wolfNightChat && assigned.includes("werewolf")) {
+    msg += "（人狼会議チャット開放中）";
+  }
   system(room, msg);
 
   broadcastState(room);
@@ -419,6 +422,9 @@ function processVoteResult(room) {
   msg += "人狼は襲撃先を";
   if (seerCount > 0) msg += "、占い師は占い先を";
   msg += "選んでください。";
+  if (room.settings.wolfNightChat && aliveWolves(room).length > 0) {
+    msg += "（人狼会議チャット開放中）";
+  }
 
   system(room, msg);
   broadcastState(room);
@@ -543,6 +549,7 @@ wss.on("connection", (ws) => {
           anonVote: true,
           revealExecuted: false,
           revealVictim: false,
+          wolfNightChat: false, // 【追加】夜の人狼会議チャット
           seerResultMode: "bw",
           discussTime: 60,
           voteTime: 120,
@@ -601,6 +608,7 @@ wss.on("connection", (ws) => {
       if (typeof msg.anonVote === "boolean") s.anonVote = msg.anonVote;
       if (typeof msg.revealExecuted === "boolean") s.revealExecuted = msg.revealExecuted;
       if (typeof msg.revealVictim === "boolean") s.revealVictim = msg.revealVictim;
+      if (typeof msg.wolfNightChat === "boolean") s.wolfNightChat = msg.wolfNightChat; // 【追加】
       if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
 
       if (Number.isInteger(msg.discussTime)) s.discussTime = Math.min(Math.max(0, msg.discussTime), 120);
@@ -683,14 +691,36 @@ wss.on("connection", (ws) => {
     }
 
     if (msg.type === "chat") {
-      // ロビーと昼のみ受付（夜・終了は無視）
-      if (room.phase !== "lobby" && room.phase !== "day") return;
-
       const text = String(msg.text ?? "").slice(0, 300);
       if (!text.trim()) return;
 
-      const senderIsGhost = !me.alive;
+      const isNight = room.phase === "night";
+      const isDayOrLobby = room.phase === "lobby" || room.phase === "day";
 
+      // 夜のチャット：wolfNightChat ON かつ 送信者が生存人狼 のみ許可
+      if (isNight) {
+        if (!room.settings.wolfNightChat) return;
+        if (me.role !== "werewolf" || !me.alive) return;
+
+        // 生存人狼にだけ配信（村人・幽霊・切断者には一切渡らない）
+        const recipients = [...room.players.values()].filter(q => q.alive && q.role === "werewolf");
+        for (const q of recipients) {
+          sendTo(q, {
+            type: "chat",
+            name: me.name,
+            text: text,
+            role: null,            // 全員人狼なので役職表示は不要
+            isGhost: false,
+            isWolfNight: true,     // 人狼会議チャットである印
+          });
+        }
+        return;
+      }
+
+      // それ以外（昼・ロビー）は従来通り。終了フェーズは不可
+      if (!isDayOrLobby) return;
+
+      const senderIsGhost = !me.alive;
       for (const q of room.players.values()) {
         const receiverIsGhost = !q.alive;
         if (senderIsGhost && !receiverIsGhost) continue; // 幽霊の发言は幽霊にだけ
@@ -704,6 +734,7 @@ wss.on("connection", (ws) => {
           text: text,
           role: roleToSend,
           isGhost: senderIsGhost,
+          isWolfNight: false,
         });
       }
       return;
