@@ -13,7 +13,14 @@ const SHERIFF_THIRD_MODES = ["lethalOnly", "shootable", "bothDie"];
 const SHERIFF_DEATH_MODES = ["sheriffOnly", "both"];
 const KILL_NIGHT_KINDS = new Set(["wolf-attack", "shoot", "kill-once"]);
 
-// ===== 役職レジストリ（土台）=====
+// 襲撃グループ設定
+// 人狼陣営は従来の人狼共有標的、第三陣営はジャッカル共有標的
+const ATTACK_GROUP_CONFIG = {
+  wolf: { allowSkip: false },
+  third: { allowSkip: true },
+};
+
+// ===== 役職レジストリ =====
 const ROLE_DEFS = {
   werewolf: {
     name: "人狼",
@@ -101,7 +108,7 @@ const ROLE_DEFS = {
     implemented: true,
     night: "wolf-attack",
     killCapable: true,
-    desc: "第三陣営。毎夜1人を襲撃できる。生存者がジャッカルだけになれば勝利。キル能力者2人（別陣営）だけ残ると反射神経勝負が発生する。",
+    desc: "第三陣営。毎夜1人を襲撃できる。襲撃しない選択も可能。生存者がジャッカルだけになれば勝利。キル能力者2人（別陣営）だけ残ると反射神経勝負が発生する。",
   },
   fox: {
     name: "妖狐",
@@ -149,8 +156,6 @@ const send = (ws, obj) => {
 const sendTo = (p, obj) => send(p.ws, obj);
 const alivePlayers = (room) => [...room.players.values()].filter((p) => p.alive);
 const aliveWolfFaction = (room) => alivePlayers(room).filter((p) => isWolfFactionRole(p.role));
-const aliveWolfAttackers = (room) =>
-  alivePlayers(room).filter((p) => ROLE_DEFS[p.role]?.night === "wolf-attack");
 const aliveMadmen = (room) => alivePlayers(room).filter((p) => p.role === "madman");
 const nameIn = (room, id) => room.players.get(id)?.name ?? id;
 
@@ -219,6 +224,32 @@ function isKillCapable(role) {
   if (!def) return false;
   return !!def.killCapable || KILL_NIGHT_KINDS.has(def.night);
 }
+
+function attackGroupKeyForRole(role) {
+  const def = ROLE_DEFS[role];
+  if (!def || def.night !== "wolf-attack") return null;
+  return def.faction;
+}
+
+function resetAttackGroups(room) {
+  room.attack = {
+    wolf: { decision: null, agreed: new Set() },
+    third: { decision: null, agreed: new Set() },
+  };
+}
+
+function getAttackGroup(room, role) {
+  const key = attackGroupKeyForRole(role);
+  if (!key) return null;
+  if (!room.attack) resetAttackGroups(room);
+  if (!room.attack[key]) room.attack[key] = { decision: null, agreed: new Set() };
+  return room.attack[key];
+}
+
+function aliveAttackersInGroup(room, key) {
+  return alivePlayers(room).filter((p) => attackGroupKeyForRole(p.role) === key);
+}
+
 function canAttackTarget(attackerRole, targetRole) {
   if (attackerRole === "jackal") return targetRole !== "jackal";
   if (isWolfFactionRole(attackerRole)) return !isWolfFactionRole(targetRole);
@@ -257,6 +288,11 @@ function teammatesFor(room, p) {
     return ids.length ? ids : null;
   }
 
+  if (p.role === "jackal") {
+    const ids = all.filter((q) => q.role === "jackal" && q.id !== p.id).map((q) => q.id);
+    return ids.length ? ids : null;
+  }
+
   if (p.role === "madman" && room.settings.madSeesWolves) {
     const ids = all.filter((q) => isWolfFactionRole(q.role)).map((q) => q.id);
     return ids.length ? ids : null;
@@ -266,8 +302,12 @@ function teammatesFor(room, p) {
 }
 
 function playerView(room, p) {
-  const isWolfFaction = isWolfFactionRole(p.role);
-  const isWolfAttacker = ROLE_DEFS[p.role]?.night === "wolf-attack";
+  const attackKey = p.alive ? attackGroupKeyForRole(p.role) : null;
+  const attackGroup = attackKey ? getAttackGroup(room, p.role) : null;
+  const attackNeeded = attackKey ? aliveAttackersInGroup(room, attackKey).length : 0;
+  const attackAgreed = attackGroup
+    ? [...attackGroup.agreed].filter((id) => room.players.get(id)?.alive).length
+    : 0;
 
   return {
     type: "state",
@@ -293,10 +333,17 @@ function playerView(room, p) {
     votesCast: alivePlayers(room).filter((q) => room.votes.has(q.id)).length,
     votesNeeded: alivePlayers(room).length,
     yourVote: room.votes.get(p.id) ?? null,
-    wolfTarget: isWolfFaction ? room.wolfTarget : null,
-    yourAgreed: isWolfAttacker ? room.wolfAgreed.has(p.id) : false,
-    wolvesAgreed: isWolfAttacker ? room.wolfAgreed.size : 0,
-    wolvesNeeded: aliveWolfAttackers(room).length,
+    attack: attackKey
+      ? {
+          group: attackKey,
+          decision: attackGroup?.decision?.type ?? null,
+          targetId: attackGroup?.decision?.type === "target" ? attackGroup.decision.targetId : null,
+          yourAgreed: attackGroup?.agreed.has(p.id) ?? false,
+          agreedCount: attackAgreed,
+          neededCount: attackNeeded,
+          canSkip: !!ATTACK_GROUP_CONFIG[attackKey]?.allowSkip,
+        }
+      : null,
     yourDivine: room.divines.get(p.id) ?? null,
     yourShoot: p.role === "sheriff" ? room.shoots.get(p.id) ?? null : null,
     shotsLeft:
@@ -396,8 +443,7 @@ function startGame(room) {
   });
 
   room.votes = new Map();
-  room.wolfTarget = null;
-  room.wolfAgreed = new Set();
+  resetAttackGroups(room);
   room.divines = new Map();
   room.protects = new Map();
   room.shoots = new Map();
@@ -758,14 +804,19 @@ function resolveNightIfReady(room) {
   const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
   const alive = alivePlayers(room);
 
+  // 準備判定
   for (const p of alive) {
     const kind = ROLE_DEFS[p.role]?.night;
     if (!kind) continue;
 
     if (kind === "wolf-attack") {
       if (firstNightNoAttack) continue;
-      if (room.wolfTarget == null) return;
-      if (!room.wolfAgreed.has(p.id)) return;
+
+      const key = attackGroupKeyForRole(p.role);
+      const group = key ? room.attack?.[key] : null;
+      if (!group?.decision) return;
+      if (group.decision.type === "target" && group.decision.targetId == null) return;
+      if (!group.agreed.has(p.id)) return;
     } else if (kind === "divine") {
       if (!room.divines.has(p.id)) return;
     } else if (kind === "protect") {
@@ -781,6 +832,7 @@ function resolveNightIfReady(room) {
     }
   }
 
+  // 護衛
   const protectedIds = new Set();
   for (const p of alive) {
     if (ROLE_DEFS[p.role]?.night === "protect" && room.protects.has(p.id)) {
@@ -790,14 +842,34 @@ function resolveNightIfReady(room) {
 
   const nightDeaths = new Map();
 
-  if (!firstNightNoAttack && room.wolfTarget != null) {
-    if (protectedIds.has(room.wolfTarget)) {
-      system(room, `🛡 護衛により ${nameIn(room, room.wolfTarget)} は襲撃から守られた。`);
-    } else {
-      nightDeaths.set(room.wolfTarget, "襲撃で死亡");
+  // 襲撃（人狼陣営・ジャッカル陣営を別グループで処理）
+  if (!firstNightNoAttack && room.attack) {
+    const protectedMsg = new Set();
+
+    for (const key of Object.keys(room.attack)) {
+      const group = room.attack[key];
+      if (!group?.decision || group.decision.type !== "target") continue;
+
+      const attackers = aliveAttackersInGroup(room, key);
+      if (attackers.length === 0) continue;
+
+      const targetId = group.decision.targetId;
+      const target = room.players.get(targetId);
+      if (!target || !target.alive) continue;
+
+      if (protectedIds.has(targetId)) {
+        if (!protectedMsg.has(targetId)) {
+          const label = key === "third" ? "ジャッカル" : "人狼";
+          system(room, `🛡 護衛により ${target.name} は${label}の襲撃から守られた。`);
+          protectedMsg.add(targetId);
+        }
+      } else {
+        nightDeaths.set(targetId, "襲撃で死亡");
+      }
     }
   }
 
+  // 占い
   for (const p of alive) {
     if (ROLE_DEFS[p.role]?.night === "divine" && room.divines.has(p.id)) {
       const t = room.players.get(room.divines.get(p.id));
@@ -810,6 +882,7 @@ function resolveNightIfReady(room) {
     }
   }
 
+  // 保安官の発砲
   for (const p of alive) {
     if (ROLE_DEFS[p.role]?.night !== "shoot") continue;
 
@@ -833,6 +906,7 @@ function resolveNightIfReady(room) {
     }
   }
 
+  // 死亡適用
   const deathLogStart = room.deathLog.length;
   for (const [id, cause] of nightDeaths) {
     const p = room.players.get(id);
@@ -963,8 +1037,7 @@ function processVoteResult(room) {
   room.subPhase = null;
   room.timeLeft = 0;
   room.votes = new Map();
-  room.wolfTarget = null;
-  room.wolfAgreed = new Set();
+  resetAttackGroups(room);
   room.divines = new Map();
   room.protects = new Map();
   room.shoots = new Map();
@@ -1041,12 +1114,22 @@ function nightAction(room, p, kind, targetId) {
     if (room.day === 1 && !room.settings.firstNightAttack) {
       return sendTo(p, { type: "error", message: "初日噛みなしの設定です" });
     }
+
+    const mates = teammatesFor(room, p);
+    if (mates?.includes(target.id)) {
+      return sendTo(p, { type: "error", message: "仲間は襲撃できません" });
+    }
+
     if (!canAttackTarget(p.role, target.role)) {
       return sendTo(p, { type: "error", message: "その相手は襲撃できません" });
     }
 
-    room.wolfTarget = targetId;
-    room.wolfAgreed.clear();
+    const group = getAttackGroup(room, p.role);
+    if (!group) return sendTo(p, { type: "error", message: "襲撃グループが見つかりません" });
+
+    group.decision = { type: "target", targetId };
+    group.agreed.clear();
+
     broadcastState(room);
     resolveNightIfReady(room);
     return;
@@ -1071,13 +1154,52 @@ function nightAction(room, p, kind, targetId) {
   }
 }
 
-function confirmWolfTarget(room, p) {
+function skipAttack(room, p) {
   if (room.phase !== "night" || !p.alive) return;
-  if (ROLE_DEFS[p.role]?.night !== "wolf-attack") return;
-  if (room.day === 1 && !room.settings.firstNightAttack) return;
-  if (room.wolfTarget == null) return sendTo(p, { type: "error", message: "まず襲撃先を選んでください" });
 
-  room.wolfAgreed.add(p.id);
+  const def = ROLE_DEFS[p.role];
+  if (!def || def.night !== "wolf-attack") return;
+
+  const key = attackGroupKeyForRole(p.role);
+  const cfg = ATTACK_GROUP_CONFIG[key];
+  if (!cfg?.allowSkip) {
+    return sendTo(p, { type: "error", message: "この陣営は襲撃しないを選べません" });
+  }
+
+  const group = getAttackGroup(room, p.role);
+  if (!group) return sendTo(p, { type: "error", message: "襲撃グループが見つかりません" });
+
+  group.decision = { type: "skip" };
+  group.agreed.clear();
+
+  broadcastState(room);
+  resolveNightIfReady(room);
+}
+
+function confirmAttack(room, p) {
+  if (room.phase !== "night" || !p.alive) return;
+
+  const def = ROLE_DEFS[p.role];
+  if (!def || def.night !== "wolf-attack") return;
+
+  const group = getAttackGroup(room, p.role);
+  if (!group) return sendTo(p, { type: "error", message: "襲撃グループが見つかりません" });
+
+  if (!group.decision) {
+    return sendTo(p, { type: "error", message: "まず襲撃先または襲撃しないを選んでください" });
+  }
+
+  if (group.decision.type === "target") {
+    const target = room.players.get(group.decision.targetId);
+    if (!target || !target.alive || target.id === p.id) {
+      group.decision = null;
+      group.agreed.clear();
+      broadcastState(room);
+      return sendTo(p, { type: "error", message: "襲撃先が無効です" });
+    }
+  }
+
+  group.agreed.add(p.id);
   broadcastState(room);
   resolveNightIfReady(room);
 }
@@ -1154,7 +1276,9 @@ function finalizeDisconnect(room, p, kind) {
     );
 
     room.votes.delete(p.id);
-    room.wolfAgreed.delete(p.id);
+    if (room.attack) {
+      for (const g of Object.values(room.attack)) g.agreed.delete(p.id);
+    }
     room.divines.delete(p.id);
     room.protects.delete(p.id);
     room.shoots.delete(p.id);
@@ -1171,7 +1295,18 @@ function finalizeDisconnect(room, p, kind) {
     if (evaluateEnd(room)) return;
 
     if (room.phase === "day") {
-      // 昼はタイマー継続
+      broadcastState(room);
+
+      if (room.subPhase === "vote") {
+        const aliveCount = alivePlayers(room).length;
+        if (aliveCount > 0 && room.votes.size >= aliveCount) {
+          if (room.timerInterval) {
+            clearInterval(room.timerInterval);
+            room.timerInterval = null;
+          }
+          setTimeout(() => processVoteResult(room), 500);
+        }
+      }
     } else {
       resolveNightIfReady(room);
     }
@@ -1264,8 +1399,10 @@ wss.on("connection", (ws) => {
         },
         players: new Map(),
         votes: new Map(),
-        wolfTarget: null,
-        wolfAgreed: new Set(),
+        attack: {
+          wolf: { decision: null, agreed: new Set() },
+          third: { decision: null, agreed: new Set() },
+        },
         divines: new Map(),
         protects: new Map(),
         shoots: new Map(),
@@ -1439,8 +1576,7 @@ wss.on("connection", (ws) => {
       room.subPhase = null;
       room.timeLeft = 0;
       room.votes = new Map();
-      room.wolfTarget = null;
-      room.wolfAgreed = new Set();
+      resetAttackGroups(room);
       room.divines = new Map();
       room.protects = new Map();
       room.shoots = new Map();
@@ -1547,10 +1683,11 @@ wss.on("connection", (ws) => {
 
     if (msg.type === "vote") vote(room, me, String(msg.targetId ?? ""));
     if (msg.type === "attack") nightAction(room, me, "wolf-attack", String(msg.targetId ?? ""));
+    if (msg.type === "skipAttack") skipAttack(room, me);
+    if (msg.type === "confirmAttack" || msg.type === "confirmWolfTarget") confirmAttack(room, me);
     if (msg.type === "divine") nightAction(room, me, "divine", String(msg.targetId ?? ""));
     if (msg.type === "protect") nightAction(room, me, "protect", String(msg.targetId ?? ""));
     if (msg.type === "shoot") nightAction(room, me, "shoot", String(msg.targetId ?? ""));
-    if (msg.type === "confirmWolfTarget") confirmWolfTarget(room, me);
   });
 
   ws.on("close", () => {
