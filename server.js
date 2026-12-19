@@ -36,6 +36,15 @@ const ROLE_DEFS = {
     night: null,
     desc: "人狼陣営。死亡したとき、ランダムな生存者を1人道連れする。切断・退出では発動しない。",
   },
+  sniper: {
+    name: "狙撃手",
+    faction: "wolf",
+    implemented: true,
+    night: null,
+    day: "snipe",
+    killCapable: true,
+    desc: "人狼陣営。昼の会議中に1人の役職を推測して狙撃できる。命中すれば相手を殺せ、外すと自分が死ぬ。設定で弾数と仲間狙撃可否を決められる。",
+  },
   wolfboy: {
     name: "人狼少年",
     faction: "wolf",
@@ -257,6 +266,25 @@ function canAttackTarget(attackerRole, targetRole) {
   return factionOf(attackerRole) !== factionOf(targetRole);
 }
 
+function resetSnipeMeetings(room) {
+  for (const p of alivePlayers(room)) {
+    if (p.role !== "sniper") continue;
+
+    if (room.settings.sniperUnlimitedShots) {
+      p.roleState.snipeTotalLeft = null;
+      p.roleState.snipeMeetingLeft = null;
+    } else {
+      if (typeof p.roleState.snipeTotalLeft !== "number") {
+        p.roleState.snipeTotalLeft = room.settings.sniperTotalShots;
+      }
+      p.roleState.snipeMeetingLeft = Math.min(
+        room.settings.sniperShotsPerMeeting,
+        p.roleState.snipeTotalLeft
+      );
+    }
+  }
+}
+
 function nightInstruction(room, roles) {
   const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
   const parts = [];
@@ -353,6 +381,23 @@ function playerView(room, p) {
           ? null
           : p.roleState.shotsLeft ?? room.settings.sheriffAmmo
         : null,
+    snipe:
+      p.role === "sniper" && p.alive
+        ? {
+            unlimited: room.settings.sniperUnlimitedShots,
+            totalLeft: room.settings.sniperUnlimitedShots
+              ? null
+              : p.roleState.snipeTotalLeft ?? 0,
+            meetingLeft: room.settings.sniperUnlimitedShots
+              ? null
+              : p.roleState.snipeMeetingLeft ?? 0,
+            canSnipe:
+              room.phase === "day" &&
+              room.subPhase === "discuss" &&
+              (room.settings.sniperUnlimitedShots || (p.roleState.snipeMeetingLeft ?? 0) > 0),
+            noTeammates: room.settings.sniperNoTeammates,
+          }
+        : null,
     duel: room.duel
       ? {
           active: room.duel.active,
@@ -440,6 +485,10 @@ function startGame(room) {
     p.roleState = {};
     if (p.role === "sheriff") {
       p.roleState.shotsLeft = room.settings.sheriffUnlimitedShots ? null : room.settings.sheriffAmmo;
+    }
+    if (p.role === "sniper") {
+      p.roleState.snipeTotalLeft = room.settings.sniperUnlimitedShots ? null : room.settings.sniperTotalShots;
+      p.roleState.snipeMeetingLeft = 0;
     }
   });
 
@@ -927,6 +976,8 @@ function resolveNightIfReady(room) {
   room.timeLeft = room.settings.discussTime;
   room.votes = new Map();
 
+  resetSnipeMeetings(room);
+
   if (nightDeathLogs.length) {
     const names = nightDeathLogs.map((d) => d.name);
     let msg = `朝になりました。昨夜は ${names.join("、")} が死亡しました。`;
@@ -1209,6 +1260,72 @@ function confirmAttack(room, p) {
   resolveNightIfReady(room);
 }
 
+function snipeAction(room, p, targetId, guessedRole) {
+  if (room.phase !== "day" || room.subPhase !== "discuss" || !p.alive) return;
+  if (p.role !== "sniper") return;
+
+  const target = room.players.get(targetId);
+  if (!target || !target.alive || target.id === p.id) {
+    return sendTo(p, { type: "error", message: "狙撃先が無効です" });
+  }
+
+  if (!room.settings.sniperUnlimitedShots) {
+    if ((p.roleState.snipeMeetingLeft ?? 0) <= 0) {
+      return sendTo(p, { type: "error", message: "この会議での狙撃弾がありません" });
+    }
+    if ((p.roleState.snipeTotalLeft ?? 0) <= 0) {
+      return sendTo(p, { type: "error", message: "狙撃の合計弾がありません" });
+    }
+  }
+
+  if (room.settings.sniperNoTeammates) {
+    const mates = teammatesFor(room, p);
+    if (mates?.includes(target.id)) {
+      return sendTo(p, { type: "error", message: "仲間は狙撃できません" });
+    }
+  }
+
+  const guessedDef = ROLE_DEFS[guessedRole];
+  if (!guessedDef || !guessedDef.implemented) {
+    return sendTo(p, { type: "error", message: "無効な役職を指定しました" });
+  }
+
+  // 弾を消費（試行した時点で消費）
+  if (!room.settings.sniperUnlimitedShots) {
+    p.roleState.snipeMeetingLeft = Math.max(0, (p.roleState.snipeMeetingLeft ?? 0) - 1);
+    p.roleState.snipeTotalLeft = Math.max(0, (p.roleState.snipeTotalLeft ?? 0) - 1);
+  }
+
+  const hit = target.role === guessedRole;
+  const deadNames = [];
+
+  if (hit) {
+    killPlayer(room, target, "日", `狙撃手 ${p.name} に狙撃された`);
+    deadNames.push(target.name);
+    sendTo(p, {
+      type: "system",
+      text: `🎯 ${target.name} を ${ROLE_NAMES[guessedRole]} と推測して狙撃した。命中した。`,
+    });
+  } else {
+    killPlayer(room, p, "日", "狙撃を外して死亡");
+    deadNames.push(p.name);
+    sendTo(p, {
+      type: "system",
+      text: `🎯 ${target.name} を ${ROLE_NAMES[guessedRole]} と推測して狙撃した。外れた。自分は死亡した。`,
+    });
+  }
+
+  processBlackCatQueue(room);
+
+  if (deadNames.length) {
+    system(room, `☠ 会議中に ${deadNames.join("、")} が死亡した。`);
+  }
+
+  if (evaluateEnd(room)) return;
+
+  broadcastState(room);
+}
+
 function handleDuelDisconnect(room, p, kind) {
   if (room.phase !== "duel") return false;
   if (!room.duel?.active) return false;
@@ -1381,6 +1498,10 @@ wss.on("connection", (ws) => {
           sheriffThirdMode: "lethalOnly",
           sheriffDeathMode: "sheriffOnly",
           sheriffCanShootMadman: false,
+          sniperUnlimitedShots: false,
+          sniperShotsPerMeeting: 1,
+          sniperTotalShots: 3,
+          sniperNoTeammates: true,
           seerResultMode: "bw",
           discussTime: 60,
           voteTime: 120,
@@ -1388,6 +1509,7 @@ wss.on("connection", (ws) => {
           roles: {
             werewolf: { count: 1, chance: 100 },
             blackcat: { count: 0, chance: 100 },
+            sniper: { count: 0, chance: 100 },
             seer: { count: 1, chance: 100 },
             madman: { count: 1, chance: 100 },
             sheriff: { count: 0, chance: 100 },
@@ -1480,6 +1602,8 @@ wss.on("connection", (ws) => {
         "blackCatChain",
         "sheriffUnlimitedShots",
         "sheriffCanShootMadman",
+        "sniperUnlimitedShots",
+        "sniperNoTeammates",
       ];
       for (const k of boolKeys) {
         if (typeof msg[k] === "boolean") s[k] = msg[k];
@@ -1501,6 +1625,12 @@ wss.on("connection", (ws) => {
       if (Number.isInteger(msg.discussTime)) s.discussTime = Math.min(Math.max(0, msg.discussTime), 120);
       if (Number.isInteger(msg.voteTime)) s.voteTime = Math.min(Math.max(0, msg.voteTime), 300);
       if (Number.isInteger(msg.sheriffAmmo)) s.sheriffAmmo = Math.min(Math.max(0, msg.sheriffAmmo), MAX_ROLE_COUNT);
+      if (Number.isInteger(msg.sniperShotsPerMeeting)) {
+        s.sniperShotsPerMeeting = Math.min(Math.max(0, msg.sniperShotsPerMeeting), MAX_ROLE_COUNT);
+      }
+      if (Number.isInteger(msg.sniperTotalShots)) {
+        s.sniperTotalShots = Math.min(Math.max(0, msg.sniperTotalShots), MAX_ROLE_COUNT);
+      }
 
       if (Number.isInteger(msg.wolfSlots)) s.factionSlots.wolf = Math.min(Math.max(0, msg.wolfSlots), MAX_PLAYERS);
       if (Number.isInteger(msg.villagerSlots)) s.factionSlots.villager = Math.min(Math.max(0, msg.villagerSlots), MAX_PLAYERS);
@@ -1719,6 +1849,7 @@ wss.on("connection", (ws) => {
     if (msg.type === "divine") nightAction(room, me, "divine", String(msg.targetId ?? ""));
     if (msg.type === "protect") nightAction(room, me, "protect", String(msg.targetId ?? ""));
     if (msg.type === "shoot") nightAction(room, me, "shoot", String(msg.targetId ?? ""));
+    if (msg.type === "snipe") snipeAction(room, me, String(msg.targetId ?? ""), String(msg.guessedRole ?? ""));
   });
 
   ws.on("close", () => {
