@@ -7,11 +7,10 @@ const MIN_PLAYERS = 4;
 const MAX_PLAYERS = 15;
 const MAX_ROLE_COUNT = 15;
 const HEARTBEAT_INTERVAL = 15000;
-const DISCONNECT_GRACE = 30000; // 切断後30秒は猶予（再接続可能）
 
 const DIVINE_MODES = ["faction", "role", "bw"];
 
-// ===== 役職レジストリ（土台）=====
+// ===== 役職レジストリ（土台・変更なし）=====
 const ROLE_DEFS = {
   werewolf: { name:"人狼", faction:"wolf", implemented:true, night:"wolf-attack",
     desc:"毎夜、仲間と相談して1人を襲撃する。人狼数が村人以上になれば勝利。" },
@@ -95,7 +94,6 @@ function reassignHostIfNeeded(room, leavingId) {
     room.hostId = null;
   }
 }
-function clearGrace(p) { if (p && p.graceTimer) { clearTimeout(p.graceTimer); p.graceTimer = null; } }
 
 function playerView(room, p) {
   const isWolf = p.role === "werewolf";
@@ -127,12 +125,10 @@ function playerView(room, p) {
 function broadcastState(room) { for (const p of room.players.values()) sendTo(p, playerView(room, p)); }
 
 function joinRoom(room, ws, name) {
-  const p = { ws, id: ws.id, name, alive: true, role: null, revealed: false,
-              token: randomUUID(), graceTimer: null, roleState: {} };
+  const p = { ws, id: ws.id, name, alive: true, role: null, revealed: false, roleState: {} };
   room.players.set(ws.id, p);
   ws.roomCode = room.code;
   send(ws, { type: "joined", code: room.code, you: ws.id });
-  send(ws, { type: "token", token: p.token, code: room.code });
   system(room, `${name} が参加しました`);
   broadcastState(room);
 }
@@ -177,7 +173,6 @@ function startGame(room) {
   shuffle(assigned);
   players.forEach((p, i) => {
     p.role = assigned[i]; p.alive = true; p.revealed = false; p.roleState = {};
-    clearGrace(p);
   });
 
   room.votes = new Map();
@@ -209,7 +204,7 @@ function startGame(room) {
   resolveNightIfReady(room);
 }
 
-// ===== 勝利条件（陣営プロファイル化）=====
+// ===== 勝利条件 =====
 function checkWin(room) {
   const alive = alivePlayers(room);
   const wolves = alive.filter(p => p.role === "werewolf").length;
@@ -435,9 +430,8 @@ function confirmWolfTarget(room, p) {
   broadcastState(room); resolveNightIfReady(room);
 }
 
-// ===== 切断の「本処理」（grace 超過 or 明示退出で呼ぶ）=====
+// ===== 切断/退出の確定処理（grace なし・即反映）=====
 function finalizeDisconnect(room, p, kind) {
-  clearGrace(p);
   if (room.phase === "lobby" || room.phase === "end") {
     room.players.delete(p.id);
     reassignHostIfNeeded(room, p.id);
@@ -446,12 +440,12 @@ function finalizeDisconnect(room, p, kind) {
   } else {
     if (p.alive) {
       p.revealed = false;
-      recordDeath(room, p, room.phase === "day" ? "日" : "夜", kind === "leave" ? "退出で死亡" : "再接続できず死亡");
+      recordDeath(room, p, room.phase === "day" ? "日" : "夜", kind === "leave" ? "退出で死亡" : "切断で死亡");
       room.votes.delete(p.id); room.wolfAgreed.delete(p.id);
       room.divines.delete(p.id); room.protects.delete(p.id);
       system(room, kind === "leave"
         ? `${p.name} が退出しました。死亡扱いとします`
-        : `${p.name} が再接続せず、死亡扱いとなりました`);
+        : `${p.name} が切断しました。死亡扱いとします`);
       if (!endIfWin(room)) {
         if (room.phase === "day") { /* 昼はタイマー継続 */ }
         else resolveNightIfReady(room);
@@ -474,27 +468,6 @@ wss.on("connection", (ws) => {
     try { msg = JSON.parse(raw); } catch { return send(ws, { type: "error", message: "JSONが不正" }); }
     const room = rooms.get(ws.roomCode);
     const me = room ? room.players.get(ws.id) : null;
-
-    if (msg.type === "reconnect") {
-      const token = String(msg.token ?? "");
-      if (!token) return send(ws, { type: "reconnect_fail" });
-      for (const r of rooms.values()) {
-        for (const p of r.players.values()) {
-          if (p.token === token) {
-            if (p.ws && p.ws !== ws) { try { p.ws.close(); } catch {} }
-            clearGrace(p);                 // 猶予をキャンセル
-            p.ws = ws;
-            ws.id = p.id; ws.roomCode = r.code; ws.isAlive = true;
-            send(ws, { type: "joined", code: r.code, you: p.id });
-            send(ws, { type: "token", token: p.token, code: r.code });
-            system(r, `${p.name} が再接続しました`);   // ← ご指定の文面
-            broadcastState(r);
-            return;
-          }
-        }
-      }
-      return send(ws, { type: "reconnect_fail" });
-    }
 
     if (msg.type === "create") {
       if (room) return send(ws, { type: "error", message: "既に部屋に入っています" });
@@ -592,18 +565,12 @@ wss.on("connection", (ws) => {
       if (room.phase !== "lobby") return;
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
 
-      // 切断中（grace 中）のユーザーを退出判定。ご指定の2段メッセージ
-      const disconnected = [...room.players.values()].filter(p => !p.ws);
-      if (disconnected.length > 0) {
-        system(room, `再接続していないユーザーは退出判定になります`);
-        for (const p of disconnected) {
-          clearGrace(p);
-          room.players.delete(p.id);
-          if (room.hostId === p.id) reassignHostIfNeeded(room, p.id);
-          system(room, `${p.name} が退出しました`);
-        }
-        broadcastState(room);
+      // 切断残骸を静かに一掃（再接続概念なし）
+      let removed = false;
+      for (const [id, p] of [...room.players]) {
+        if (!p.ws) { room.players.delete(id); removed = true; if (room.hostId === id) reassignHostIfNeeded(room, id); }
       }
+      if (removed) broadcastState(room);
 
       if (room.players.size === 0) { rooms.delete(room.code); return; }
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
@@ -622,15 +589,13 @@ wss.on("connection", (ws) => {
       if (room.phase !== "end") return;
       if (room.hostId !== ws.id) return send(ws, { type: "error", message: "ロビーに戻せるのはホストだけです" });
       if (room.timerInterval) clearInterval(room.timerInterval);
-      for (const [id, p] of [...room.players]) {
-        if (!p.ws) { clearGrace(p); room.players.delete(id); }
-      }
+      for (const [id, p] of [...room.players]) if (!p.ws) room.players.delete(id);
       room.phase = "lobby"; room.day = 0; room.winner = null; room.subPhase = null; room.timeLeft = 0;
       room.votes = new Map(); room.wolfTarget = null; room.wolfAgreed = new Set();
       room.divines = new Map(); room.protects = new Map(); room.divineResults = new Map();
       room.deathLog = []; room.voteLog = [];
       for (const p of room.players.values()) {
-        p.alive = true; p.role = null; p.revealed = false; p.roleState = {}; clearGrace(p);
+        p.alive = true; p.role = null; p.revealed = false; p.roleState = {};
       }
       system(room, "ロビーに戻りました。設定を確認して再開始できます。");
       broadcastState(room);
@@ -668,31 +633,20 @@ wss.on("connection", (ws) => {
     if (msg.type === "confirmWolfTarget") confirmWolfTarget(room, me);
   });
 
-  // 切断：即死亡/退室せず grace スタート + フェーズ別の告知（ご指定の文面）
+  // 切断：grace なし・即確定（二重タブで古い接続が新接続を壊すのはガード）
   ws.on("close", () => {
     const room = rooms.get(ws.roomCode);
     if (!room) return;
     const p = room.players.get(ws.id);
     if (!p) return;
-    if (p.ws !== ws) return;            // ← 修正A: 古い接続が新しい接続を壊さないガード
+    if (p.ws !== ws) return;
     p.ws = null;
-    if (room.phase === "lobby") {
-      system(room, `${p.name} が切断しました。30秒以内に再接続しなかったり、再接続までに試合が開始した場合退出扱いとなります`);
-    } else if (room.phase === "end") {
-      system(room, `${p.name} が切断しました。30秒以内に再接続しなかった場合退出扱いとなります`);
-    } else {
-      system(room, `${p.name} が切断しました。30秒以内に再接続しなかった場合、死亡扱いとなります`);
-    }
-    broadcastState(room);
-    // 30秒ぴったりの grace タイマー
-    p.graceTimer = setTimeout(() => {
-      if (p.ws === null && room.players.has(p.id)) finalizeDisconnect(room, p, "disconnect");
-    }, DISCONNECT_GRACE);
+    finalizeDisconnect(room, p, "disconnect");
     ws.roomCode = undefined;
   });
 });
 
-// ハートビート：ping/pong のみ（grace は per-player タイマーで管理）
+// ハートビート：ping/pong のみ（ゾンビ接続の terminate 用。grace 監視は廃止）
 setInterval(() => {
   for (const client of wss.clients) {
     if (client.isAlive === false) { if (client.readyState === 1) client.terminate(); continue; }
