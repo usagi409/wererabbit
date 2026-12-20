@@ -32,17 +32,17 @@ const ROLE_DEFS = {
     name: "黒猫",
     faction: "wolf",
     implemented: true,
-    night: null,
+    night: null, // 黒猫は夜行動なし（死亡時発動のみ）
     desc: "人狼陣営。死亡したとき、ランダムな生存者を1人道連れする。切断・退出では発動しない。",
   },
   sniper: {
     name: "狙撃手",
     faction: "wolf",
     implemented: true,
-    night: null,
-    day: "snipe",
+    night: "wolf-attack", // ★ 修正: 人狼襲撃に参加可能にする
+    day: "snipe",         // ★ 追加: 昼に狙撃能力を持つ
     killCapable: true,
-    desc: "人狼陣営。昼の会議中に1人の役職を推測して狙撃できる。命中すれば相手を殺せ、外すと自分が死ぬ。設定で弾数と仲間狙撃可否を決められる。",
+    desc: "人狼陣営。夜は人狼として襲撃に参加でき、昼は1人の役職を推測して狙撃できる。命中すれば相手を殺せ、外すと自分が死ぬ。",
   },
   wolfboy: {
     name: "人狼少年",
@@ -1525,7 +1525,7 @@ wss.on("connection", (ws) => {
           sniperShotsPerMeeting: 1,
           sniperTotalShots: 3,
           sniperNoTeammates: true,
-          allowVoteChange: false, // ★ NEW: デフォルト OFF
+          allowVoteChange: false,
           seerResultMode: "bw",
           discussTime: 60,
           voteTime: 120,
@@ -1628,7 +1628,7 @@ wss.on("connection", (ws) => {
         "sheriffCanShootMadman",
         "sniperUnlimitedShots",
         "sniperNoTeammates",
-        "allowVoteChange", // ★ NEW
+        "allowVoteChange",
       ];
       for (const k of boolKeys) {
         if (typeof msg[k] === "boolean") s[k] = msg[k];
