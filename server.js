@@ -32,14 +32,14 @@ const ROLE_DEFS = {
     name: "黒猫",
     faction: "wolf",
     implemented: true,
-    night: null, // 黒猫は夜行動なし（死亡時発動のみ）
-    desc: "人狼陣営。死亡したとき、ランダムな生存者を1人道連れする。切断・退出では発動しない。",
+    night: "wolf-attack", // ★ 修正: 黒猫も人狼襲撃に参加可能にした
+    desc: "人狼陣営。毎夜、仲間と相談して1人を襲撃できる。死亡したとき、ランダムな生存者を1人道連れする。切断・退出では発動しない。",
   },
   sniper: {
     name: "狙撃手",
     faction: "wolf",
     implemented: true,
-    night: "wolf-attack", // ★ 修正: 人狼襲撃に参加可能にする
+    night: "wolf-attack", // ★ 前回修正済み: 人狼襲撃に参加可能
     day: "snipe",         // ★ 追加: 昼に狙撃能力を持つ
     killCapable: true,
     desc: "人狼陣営。夜は人狼として襲撃に参加でき、昼は1人の役職を推測して狙撃できる。命中すれば相手を殺せ、外すと自分が死ぬ。",
