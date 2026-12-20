@@ -14,7 +14,6 @@ const SHERIFF_DEATH_MODES = ["sheriffOnly", "both"];
 const KILL_NIGHT_KINDS = new Set(["wolf-attack", "shoot", "kill-once"]);
 
 // 襲撃グループ設定
-// 人狼陣営は従来の人狼共有標的、第三陣営はジャッカル共有標的
 const ATTACK_GROUP_CONFIG = {
   wolf: { allowSkip: false },
   third: { allowSkip: true },
@@ -393,7 +392,7 @@ function playerView(room, p) {
               : p.roleState.snipeMeetingLeft ?? 0,
             canSnipe:
               room.phase === "day" &&
-              room.subPhase === "discuss" &&
+              (room.subPhase === "discuss" || room.subPhase === "vote") &&
               (room.settings.sniperUnlimitedShots || (p.roleState.snipeMeetingLeft ?? 0) > 0),
             noTeammates: room.settings.sniperNoTeammates,
           }
@@ -1018,7 +1017,8 @@ function startTimer(room) {
         room.votes.clear();
         system(
           room,
-          `議論時間終了。投票時間 (${room.settings.voteTime}秒) に移ります。投票してください（投票は変更できます）。`
+          `議論時間終了。投票時間 (${room.settings.voteTime}秒) に移ります。投票してください。` +
+            (room.settings.allowVoteChange ? "（投票は変更できます）" : "（一度投票すると変更できません）")
         );
         broadcastState(room);
         startTimer(room);
@@ -1115,6 +1115,11 @@ function processVoteResult(room) {
 
 function vote(room, p, targetId) {
   if (room.phase !== "day" || room.subPhase !== "vote" || !p.alive) return;
+
+  // 投票ロックチェック
+  if (!room.settings.allowVoteChange && room.votes.has(p.id)) {
+    return sendTo(p, { type: "error", message: "投票はすでに変更できません" });
+  }
 
   if (targetId === "skip") {
     room.votes.set(p.id, "skip");
@@ -1261,7 +1266,8 @@ function confirmAttack(room, p) {
 }
 
 function snipeAction(room, p, targetId, guessedRole) {
-  if (room.phase !== "day" || room.subPhase !== "discuss" || !p.alive) return;
+  if (room.phase !== "day" || !p.alive) return;
+  if (room.subPhase !== "discuss" && room.subPhase !== "vote") return;
   if (p.role !== "sniper") return;
 
   const target = room.players.get(targetId);
@@ -1319,6 +1325,23 @@ function snipeAction(room, p, targetId, guessedRole) {
 
   if (deadNames.length) {
     system(room, `☠ 会議中に ${deadNames.join("、")} が死亡した。`);
+    
+    // ★ 投票のリセット ★
+    if (room.subPhase === "vote") {
+      room.votes.clear();
+      system(room, "🗳️ 死亡が発生したため、全員の投票がリセットされました。再度投票してください。");
+      
+      // タイマー停止＆再開（全員が再投票しやすいように少し時間を戻す）
+      if (room.timerInterval) {
+        clearInterval(room.timerInterval);
+        room.timerInterval = null;
+      }
+      // 残り時間が少なければ延長（最低10秒確保）
+      if (room.timeLeft < 10) {
+        room.timeLeft = 10;
+      }
+      startTimer(room);
+    }
   }
 
   if (evaluateEnd(room)) return;
@@ -1502,6 +1525,7 @@ wss.on("connection", (ws) => {
           sniperShotsPerMeeting: 1,
           sniperTotalShots: 3,
           sniperNoTeammates: true,
+          allowVoteChange: false, // ★ NEW: デフォルト OFF
           seerResultMode: "bw",
           discussTime: 60,
           voteTime: 120,
@@ -1604,6 +1628,7 @@ wss.on("connection", (ws) => {
         "sheriffCanShootMadman",
         "sniperUnlimitedShots",
         "sniperNoTeammates",
+        "allowVoteChange", // ★ NEW
       ];
       for (const k of boolKeys) {
         if (typeof msg[k] === "boolean") s[k] = msg[k];
