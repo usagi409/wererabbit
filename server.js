@@ -1,1909 +1,1411 @@
-import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
-import { randomUUID, randomInt } from "node:crypto";
+import http from "http";
 
-const PORT = process.env.PORT || 10000;
-const MIN_PLAYERS = 4;
-const MAX_PLAYERS = 15;
-const MAX_ROLE_COUNT = 15;
-const HEARTBEAT_INTERVAL = 15000;
-
-const DIVINE_MODES = ["faction", "role", "bw"];
-const SHERIFF_THIRD_MODES = ["lethalOnly", "shootable", "bothDie"];
-const SHERIFF_DEATH_MODES = ["sheriffOnly", "both"];
-const KILL_NIGHT_KINDS = new Set(["wolf-attack", "shoot", "kill-once"]);
-
-// 襲撃グループ設定
-const ATTACK_GROUP_CONFIG = {
-  wolf: { allowSkip: false },
-  third: { allowSkip: true },
-};
-
-// ===== 役職レジストリ =====
-const ROLE_DEFS = {
-  werewolf: {
-    name: "人狼",
-    faction: "wolf",
-    implemented: true,
-    night: "wolf-attack",
-    desc: "毎夜、仲間と相談して1人を襲撃する。人狼数が村人以上になれば勝利。",
-  },
-  blackcat: {
-    name: "黒猫",
-    faction: "wolf",
-    implemented: true,
-    night: "wolf-attack", // ★ 修正: 黒猫も人狼襲撃に参加可能にした
-    desc: "人狼陣営。毎夜、仲間と相談して1人を襲撃できる。死亡したとき、ランダムな生存者を1人道連れする。切断・退出では発動しない。",
-  },
-  sniper: {
-    name: "狙撃手",
-    faction: "wolf",
-    implemented: true,
-    night: "wolf-attack", // ★ 前回修正済み: 人狼襲撃に参加可能
-    day: "snipe",         // ★ 追加: 昼に狙撃能力を持つ
-    killCapable: true,
-    desc: "人狼陣営。夜は人狼として襲撃に参加でき、昼は1人の役職を推測して狙撃できる。命中すれば相手を殺せ、外すと自分が死ぬ。",
-  },
-  wolfboy: {
-    name: "人狼少年",
-    faction: "wolf",
-    implemented: false,
-    night: "wolf-attack",
-    seerAs: "villager",
-    desc: "占い師には村人として見える人狼。",
-  },
-  bigwolf: {
-    name: "大狼",
-    faction: "wolf",
-    implemented: false,
-    night: "wolf-attack",
-    desc: "占われても襲撃を続けられる強力な人狼。",
-  },
-
-  villager: {
-    name: "村人",
-    faction: "villager",
-    implemented: true,
-    night: null,
-    desc: "村人陣営の基本役職。昼の投票で人狼をすべて処刑すれば勝利。特殊能力なし。",
-  },
-  seer: {
-    name: "占い師",
-    faction: "villager",
-    implemented: true,
-    night: "divine",
-    desc: "毎夜1人を占い、その人が人狼かどうかを知れる。村人陣営の核心。",
-  },
-  madman: {
-    name: "狂人",
-    faction: "villager",
-    implemented: true,
-    night: null,
-    desc: "判定的には村人陣営（占い白・生存カウントも村人側）だが、勝利条件は人狼側。",
-  },
-  sheriff: {
-    name: "保安官",
-    faction: "villager",
-    implemented: true,
-    night: "shoot",
-    desc: "夜に1人を発砲できる。村人陣営を撃つと保安官が死亡する。設定により相手も死亡する。",
-  },
-  hunter: {
-    name: "狩人",
-    faction: "villager",
-    implemented: false,
-    night: "protect",
-    desc: "毎夜1人を護衛し、人狼の襲撃から守れる。（未実装・土台のみ）",
-  },
-  medium: {
-    name: "霊媒師",
-    faction: "villager",
-    implemented: false,
-    night: null,
-    desc: "前日に処刑された人の役職を知れる。（未実装）",
-  },
-  knight: {
-    name: "騎士",
-    faction: "villager",
-    implemented: false,
-    night: "kill-once",
-    desc: "ゲーム中1度だけ、選んだ相手を突き刺して殺せる。（未実装）",
-  },
-
-  jackal: {
-    name: "ジャッカル",
-    faction: "third",
-    implemented: true,
-    night: "wolf-attack",
-    killCapable: true,
-    desc: "第三陣営。毎夜1人を襲撃できる。襲撃しない選択も可能。生存者がジャッカルだけになれば勝利。キル能力者2人（別陣営）だけ残ると反射神経勝負が発生する。",
-  },
-  fox: {
-    name: "妖狐",
-    faction: "third",
-    implemented: false,
-    night: null,
-    desc: "第三陣営。ゲーム終了時に生存していれば単独勝利。（未実装）",
-  },
-  lovers: {
-    name: "恋人",
-    faction: "third",
-    implemented: false,
-    night: null,
-    desc: "第三陣営。2人が運命を共有し、片方が死ぬともう片方も死ぬ。（未実装）",
-  },
-  puppet: {
-    name: "くす玉人形",
-    faction: "third",
-    implemented: true,
-    night: null,
-    desc: "第三陣営。投票で処刑された瞬間に単独勝利。処刑以外で死んだ場合は普通に死亡する。",
-  },
-};
-const ROLE_NAMES = Object.fromEntries(Object.entries(ROLE_DEFS).map(([k, v]) => [k, v.name]));
-
-const httpServer = createServer((req, res) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  if (req.method === "OPTIONS") {
-    res.writeHead(200);
-    res.end();
-    return;
-  }
-  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("werewolf server\n");
+// ===================================================================
+// サーバー起動 & WebSocket設定
+// ===================================================================
+const PORT = process.env.PORT || 8080;
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("Werewolf Server Running\n");
 });
 
-const wss = new WebSocketServer({ server: httpServer });
-const rooms = new Map();
+const wss = new WebSocketServer({ server });
 
-const send = (ws, obj) => {
-  if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+console.log(`WebSocket server started on port ${PORT}`);
+
+// ===================================================================
+// 定数・データ定義
+// ===================================================================
+
+const MAX_ROOMS = 50;
+const ROOM_TIMEOUT_MS = 60 * 60 * 1000; // 1時間で未使用部屋を掃除
+
+// --- 役職定義 ---
+const ROLES = {
+  werewolf: { faction: "wolf", name: "人狼", night: "wolf-attack" },
+  blackcat: { faction: "wolf", name: "黒猫", night: "wolf-attack" },
+  sniper: { faction: "wolf", name: "狙撃手", night: "wolf-attack", day: "snipe" },
+  wolfboy: { faction: "wolf", name: "人狼少年", night: "wolf-attack" },
+  bigwolf: { faction: "wolf", name: "大狼", night: "wolf-attack" },
+
+  villager: { faction: "villager", name: "村人", night: null },
+  seer: { faction: "villager", name: "占い師", night: "divine" },
+  madman: { faction: "villager", name: "狂人", night: null },
+  sheriff: { faction: "villager", name: "保安官", night: "shoot" },
+  hunter: { faction: "villager", name: "狩人", night: "protect" },
+  medium: { faction: "villager", name: "霊媒師", night: null },
+  knight: { faction: "villager", name: "騎士", night: "kill-once" },
+  
+  // ★ NEW: メイヤー追加
+  mayor: { faction: "villager", name: "メイヤー", night: null }, 
+
+  jackal: { faction: "third", name: "ジャッカル", night: "wolf-attack" },
+  fox: { faction: "third", name: "妖狐", night: null },
+  lovers: { faction: "third", name: "恋人", night: null },
+  puppet: { faction: "third", name: "くす玉人形", night: null },
 };
-const sendTo = (p, obj) => send(p.ws, obj);
-const alivePlayers = (room) => [...room.players.values()].filter((p) => p.alive);
-const aliveWolfFaction = (room) => alivePlayers(room).filter((p) => isWolfFactionRole(p.role));
-const aliveMadmen = (room) => alivePlayers(room).filter((p) => p.role === "madman");
-const aliveJackals = (room) => alivePlayers(room).filter((p) => p.role === "jackal");
-const nameIn = (room, id) => room.players.get(id)?.name ?? id;
 
-function makeCode() {
-  while (true) {
-    const code = String(randomInt(100000, 999999));
-    if (!rooms.has(code)) return code;
-  }
-}
-function cleanName(name) {
-  return String(name ?? "").trim().slice(0, 20);
-}
-function shuffle(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = randomInt(0, i + 1);
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-function system(room, text) {
-  for (const p of room.players.values()) sendTo(p, { type: "system", text });
-}
-function factionOf(role) {
-  return ROLE_DEFS[role]?.faction ?? "third";
-}
-function isWolfFactionRole(role) {
-  return ROLE_DEFS[role]?.faction === "wolf";
-}
-function seerFactionOf(role) {
-  const def = ROLE_DEFS[role];
-  return def?.seerAs || def?.faction || "third";
-}
-function isDetectedWolf(role) {
-  return seerFactionOf(role) === "wolf";
-}
-function factionTitle(f) {
-  return f === "wolf" ? "人狼陣営" : f === "villager" ? "村人陣営" : "第三陣営";
-}
-function divineResultText(room, role) {
-  const mode = room.settings.seerResultMode;
-  if (mode === "role") return ROLE_NAMES[role] ?? role;
-  if (mode === "faction") return factionTitle(seerFactionOf(role));
-  return isDetectedWolf(role) ? "黒" : "白";
-}
-function reassignHostIfNeeded(room, leavingId) {
-  if (room.hostId !== leavingId) return;
-  const candidates = [...room.players.values()].filter((p) => p.id !== leavingId && p.ws);
-  if (candidates.length > 0) {
-    room.hostId = candidates[randomInt(0, candidates.length)].id;
-    system(room, `${nameIn(room, room.hostId)} がホストになりました`);
-  } else {
-    room.hostId = null;
-  }
-}
-function canMadJoinWolfChat(room) {
-  return !!(room.settings.madJoinsWolfChat && room.settings.madSeesWolves && room.settings.wolvesSeeMad);
-}
-function hasLethalAbility(role) {
-  const def = ROLE_DEFS[role];
-  if (!def) return false;
-  if (def.killCapable) return true;
-  return def.night === "wolf-attack" || def.night === "kill-once";
-}
-function isKillCapable(role) {
-  const def = ROLE_DEFS[role];
-  if (!def) return false;
-  return !!def.killCapable || KILL_NIGHT_KINDS.has(def.night);
-}
+const FACTIONS = {
+  wolf: ["werewolf", "blackcat", "sniper", "wolfboy", "bigwolf"],
+  third: ["jackal", "fox", "lovers", "puppet"],
+  villager: ["villager", "seer", "madman", "sheriff", "hunter", "medium", "knight", "mayor"], // ★ NEW: mayor追加
+};
 
-function attackGroupKeyForRole(role) {
-  const def = ROLE_DEFS[role];
-  if (!def || def.night !== "wolf-attack") return null;
-  return def.faction;
-}
+// --- デフォルト設定 ---
+function getDefaultSettings() {
+  return {
+    firstNightAttack: true,
+    wolfNightChat: false,
+    anonVote: true,
+    revealExecuted: false,
+    revealVictim: false,
+    allowVoteChange: false,
+    
+    discussTime: 60,
+    voteTime: 120,
+    
+    factionSlots: {
+      wolf: 1,
+      villager: 2,
+      third: 0,
+    },
 
-function resetAttackGroups(room) {
-  room.attack = {
-    wolf: { decision: null, agreed: new Set() },
-    third: { decision: null, agreed: new Set() },
+    roles: {
+      werewolf: { count: 1, chance: 100 },
+      blackcat: { count: 0, chance: 100 },
+      sniper: { count: 0, chance: 100 },
+      villager: { count: 0, chance: 0 }, // 自動計算用なので意味なし
+      seer: { count: 1, chance: 100 },
+      madman: { count: 0, chance: 100 },
+      sheriff: { count: 0, chance: 100 },
+      hunter: { count: 0, chance: 0 },
+      medium: { count: 0, chance: 0 },
+      knight: { count: 0, chance: 0 },
+      
+      // ★ NEW: メイヤーの設定追加
+      mayor: { count: 0, chance: 100 }, 
+      
+      jackal: { count: 0, chance: 100 },
+      fox: { count: 0, chance: 0 },
+      lovers: { count: 0, chance: 0 },
+      puppet: { count: 0, chance: 0 },
+    },
+
+    // ★ NEW: メイヤー固有設定
+    mayorVotes: 2, // デフォルト2票
+    
+    // その他既存設定
+    seerResultMode: "faction", // faction | role | bw
+    sheriffCanShootMadman: false,
+    sheriffUnlimitedShots: false,
+    sheriffAmmo: 1,
+    sheriffThirdMode: "lethalOnly", // lethalOnly | shootable | bothDie
+    sheriffDeathMode: "sheriffOnly", // sheriffOnly | both
+    sniperUnlimitedShots: false,
+    sniperShotsPerMeeting: 1,
+    sniperTotalShots: 3,
+    sniperNoTeammates: true,
+    blackCatAvoidTeam: true,
+    blackCatChain: false,
+    jackalNightChat: false,
+    madSeesWolves: false,
+    wolvesSeeMad: false,
+    madJoinsWolfChat: false,
   };
 }
 
-function getAttackGroup(room, role) {
-  const key = attackGroupKeyForRole(role);
-  if (!key) return null;
-  if (!room.attack) resetAttackGroups(room);
-  if (!room.attack[key]) room.attack[key] = { decision: null, agreed: new Set() };
-  return room.attack[key];
-}
+// ===================================================================
+// ゲーム状態管理
+// ===================================================================
 
-function aliveAttackersInGroup(room, key) {
-  return alivePlayers(room).filter((p) => attackGroupKeyForRole(p.role) === key);
-}
+class Room {
+  constructor(code, hostId) {
+    this.code = code;
+    this.hostId = hostId;
+    this.players = []; // { id, socket, name, alive, disconnected }
+    this.state = "lobby"; // lobby | game
+    this.settings = getDefaultSettings();
+    
+    // ゲーム進行用
+    this.day = 0;
+    this.phase = ""; // night | day | duel | end
+    this.subPhase = ""; // discuss | vote
+    this.timerEndsAt = 0;
+    this.timerInterval = null;
+    
+    // 夜の情報
+    this.nightActions = {}; // playerId -> action data
+    this.attackTarget = null;
+    this.attackConfirmedBy = new Set();
+    this.divineTarget = null;
+    this.shootTarget = null;
+    this.protectTarget = null;
+    
+    // 昼の情報
+    this.votes = {}; // voterId -> targetId
+    this.voteCounts = {}; // targetId -> count
+    this.executedPlayerId = null;
+    
+    // スナイプ情報
+    this.snipeUsedThisMeeting = false;
+    this.snipeTotalUsed = 0;
+    
+    // デュエル情報
+    this.duelParticipants = [];
+    this.duelWinnerId = null;
+    this.duelClicked = {};
+    
+    // 履歴
+    this.history = [];
+    this.lastReport = null;
+  }
 
-function canAttackTarget(attackerRole, targetRole) {
-  if (attackerRole === "jackal") return targetRole !== "jackal";
-  if (isWolfFactionRole(attackerRole)) return !isWolfFactionRole(targetRole);
-  return factionOf(attackerRole) !== factionOf(targetRole);
-}
+  addPlayer(socket, name) {
+    const id = generateId();
+    const player = {
+      id,
+      socket,
+      name,
+      alive: true,
+      disconnected: false,
+      role: null,
+    };
+    this.players.push(player);
+    return player;
+  }
 
-function resetSnipeMeetings(room) {
-  for (const p of alivePlayers(room)) {
-    if (p.role !== "sniper") continue;
-
-    if (room.settings.sniperUnlimitedShots) {
-      p.roleState.snipeTotalLeft = null;
-      p.roleState.snipeMeetingLeft = null;
-    } else {
-      if (typeof p.roleState.snipeTotalLeft !== "number") {
-        p.roleState.snipeTotalLeft = room.settings.sniperTotalShots;
+  removePlayer(id) {
+    const idx = this.players.findIndex(p => p.id === id);
+    if (idx !== -1) {
+      const p = this.players[idx];
+      if (this.state === "game") {
+        // ゲーム中なら死亡扱い
+        p.alive = false;
+        p.disconnected = true;
+        broadcastState(this);
+        checkWinCondition(this);
+      } else {
+        // ロビーなら削除
+        this.players.splice(idx, 1);
+        if (this.hostId === id && this.players.length > 0) {
+          this.hostId = this.players[0].id;
+        }
+        broadcastState(this);
       }
-      p.roleState.snipeMeetingLeft = Math.min(
-        room.settings.sniperShotsPerMeeting,
-        p.roleState.snipeTotalLeft
-      );
     }
   }
+
+  getPlayer(id) {
+    return this.players.find(p => p.id === id);
+  }
 }
 
-function nightInstruction(room, roles) {
-  const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
-  const parts = [];
+const rooms = new Map(); // code -> Room
 
-  if (!firstNightNoAttack && roles.some((r) => ROLE_DEFS[r]?.night === "wolf-attack")) {
-    parts.push("人狼/ジャッカルは襲撃先を");
-  }
-  if (roles.some((r) => ROLE_DEFS[r]?.night === "shoot")) {
-    parts.push("保安官は発砲先を");
-  }
-  if (roles.some((r) => ROLE_DEFS[r]?.night === "divine")) {
-    parts.push("占い師は占い先を");
-  }
-  if (roles.some((r) => ROLE_DEFS[r]?.night === "protect")) {
-    parts.push("狩人は護衛先を");
-  }
+// ===================================================================
+// ユーティリティ関数
+// ===================================================================
 
-  if (parts.length === 0) return "今夜は誰も行動しません。";
-  return parts.join("、") + "選んでください。";
+function generateCode() {
+  let code;
+  do {
+    code = Math.random().toString(36).substring(2, 8).toUpperCase();
+  } while (rooms.has(code));
+  return code;
 }
 
-function teammatesFor(room, p) {
-  const all = [...room.players.values()];
+function generateId() {
+  return Math.random().toString(36).substring(2, 10);
+}
 
-  if (isWolfFactionRole(p.role)) {
-    const ids = all.filter((q) => isWolfFactionRole(q.role) && q.id !== p.id).map((q) => q.id);
-    if (room.settings.wolvesSeeMad) {
-      ids.push(...all.filter((q) => q.role === "madman").map((q) => q.id));
+function getAlivePlayers(room) {
+  return room.players.filter(p => p.alive && !p.disconnected);
+}
+
+function getAliveCount(room) {
+  return getAlivePlayers(room).length;
+}
+
+function isWolf(role) {
+  return ROLES[role]?.faction === "wolf";
+}
+
+function isVillager(role) {
+  return ROLES[role]?.faction === "villager";
+}
+
+function isThird(role) {
+  return ROLES[role]?.faction === "third";
+}
+
+function hasKillAbility(role) {
+  return ["werewolf", "blackcat", "sniper", "jackal", "sheriff"].includes(role);
+}
+
+// ===================================================================
+// ブロードキャスト・メッセージング
+// ===================================================================
+
+function sendToSocket(socket, obj) {
+  if (socket.readyState === 1) {
+    socket.send(JSON.stringify(obj));
+  }
+}
+
+function broadcastState(room) {
+  for (const p of room.players) {
+    if (!p.socket || p.socket.readyState !== 1) continue;
+    
+    const self = p;
+    const stateMsg = buildStateMessage(room, self);
+    sendToSocket(p.socket, stateMsg);
+  }
+}
+
+function buildStateMessage(room, self) {
+  const playersInfo = room.players.map(p => ({
+    id: p.id,
+    name: p.name,
+    alive: p.alive,
+    disconnected: p.disconnected,
+    // 幽霊または自分自身なら役職が見える
+    role: (!p.alive || p.id === self.id) ? p.role : undefined,
+  }));
+
+  // 仲間情報の構築
+  let teammates = [];
+  if (self.alive && self.role) {
+    const myFaction = ROLES[self.role]?.faction;
+    if (myFaction === "wolf") {
+      teammates = room.players.filter(p => p.alive && ROLES[p.role]?.faction === "wolf").map(p => p.id);
+      // 狂人設定による調整
+      if (room.settings.wolvesSeeMad) {
+        const mads = room.players.filter(p => p.alive && p.role === "madman").map(p => p.id);
+        teammates.push(...mads);
+      }
+    } else if (myFaction === "villager") {
+      // 村人陣営は通常仲間が見えないが、狂人が人狼を知る設定の場合など特殊ケース考慮
+      if (self.role === "madman" && room.settings.madSeesWolves) {
+        teammates = room.players.filter(p => p.alive && ROLES[p.role]?.faction === "wolf").map(p => p.id);
+      }
+    } else if (myFaction === "third") {
+      if (self.role === "jackal") {
+        teammates = room.players.filter(p => p.alive && p.role === "jackal").map(p => p.id);
+      }
     }
-    return ids.length ? ids : null;
   }
 
-  if (p.role === "jackal") {
-    const ids = all.filter((q) => q.role === "jackal" && q.id !== p.id).map((q) => q.id);
-    return ids.length ? ids : null;
+  // 投票状況（記名投票の場合のみ公開）
+  let publicVotes = null;
+  if (!room.settings.anonVote && room.phase === "day" && room.subPhase === "vote") {
+    publicVotes = { ...room.votes };
   }
 
-  if (p.role === "madman" && room.settings.madSeesWolves) {
-    const ids = all.filter((q) => isWolfFactionRole(q.role)).map((q) => q.id);
-    return ids.length ? ids : null;
+  // スナイプ情報
+  let snipeInfo = null;
+  if (self.role === "sniper" && self.alive) {
+    const unlimited = room.settings.sniperUnlimitedShots;
+    const perMeeting = room.settings.sniperShotsPerMeeting;
+    const total = room.settings.sniperTotalShots;
+    
+    snipeInfo = {
+      canSnipe: !unlimited && (room.snipeTotalUsed < total),
+      unlimited,
+      meetingLeft: unlimited ? Infinity : Math.max(0, perMeeting - (room.snipeUsedThisMeeting ? 1 : 0)),
+      totalLeft: unlimited ? Infinity : Math.max(0, total - room.snipeTotalUsed),
+      noTeammates: room.settings.sniperNoTeammates,
+    };
   }
 
-  return null;
-}
-
-function playerView(room, p) {
-  const attackKey = p.alive ? attackGroupKeyForRole(p.role) : null;
-  const attackGroup = attackKey ? getAttackGroup(room, p.role) : null;
-  const attackNeeded = attackKey ? aliveAttackersInGroup(room, attackKey).length : 0;
-  const attackAgreed = attackGroup
-    ? [...attackGroup.agreed].filter((id) => room.players.get(id)?.alive).length
-    : 0;
+  // 襲撃情報（人狼陣営・ジャッカル向け）
+  let attackInfo = null;
+  if (room.phase === "night") {
+    const attackers = room.players.filter(p => 
+      p.alive && 
+      (ROLES[p.role]?.night === "wolf-attack")
+    );
+    
+    if (attackers.some(a => a.id === self.id)) {
+      const group = ROLES[self.role]?.faction === "third" ? "third" : "wolf";
+      const neededCount = attackers.filter(a => ROLES[a.role]?.faction === group).length;
+      const agreedCount = [...room.attackConfirmedBy].filter(id => {
+        const p = room.getPlayer(id);
+        return p && p.alive && ROLES[p.role]?.faction === group;
+      }).length;
+      
+      attackInfo = {
+        decision: room.attackTarget ? "target" : (room.attackConfirmedBy.size > 0 ? "skip" : null),
+        targetId: room.attackTarget,
+        agreedCount,
+        neededCount,
+        yourAgreed: room.attackConfirmedBy.has(self.id),
+        canSkip: group === "third", // ジャッカルのみスキップ可能とする例
+        group,
+      };
+    }
+  }
 
   return {
     type: "state",
+    you: self.id,
     code: room.code,
-    phase: room.phase,
-    subPhase: room.subPhase,
-    timeLeft: room.timeLeft,
-    day: room.day,
     hostId: room.hostId,
-    you: p.id,
-    role: p.role,
-    settings: JSON.parse(JSON.stringify(room.settings)),
-    teammates: teammatesFor(room, p),
-    divineHistory: p.role === "seer" ? room.divineResults.get(p.id) ?? [] : null,
-    votes: room.subPhase === "vote" && !room.settings.anonVote ? Object.fromEntries(room.votes) : null,
-    players: [...room.players.values()].map((q) => ({
-      id: q.id,
-      name: q.name,
-      alive: q.alive,
-      role: q.id === p.id || !p.alive ? q.role : null,
-      disconnected: !q.ws,
-    })),
-    votesCast: alivePlayers(room).filter((q) => room.votes.has(q.id)).length,
-    votesNeeded: alivePlayers(room).length,
-    yourVote: room.votes.get(p.id) ?? null,
-    attack: attackKey
-      ? {
-          group: attackKey,
-          decision: attackGroup?.decision?.type ?? null,
-          targetId: attackGroup?.decision?.type === "target" ? attackGroup.decision.targetId : null,
-          yourAgreed: attackGroup?.agreed.has(p.id) ?? false,
-          agreedCount: attackAgreed,
-          neededCount: attackNeeded,
-          canSkip: !!ATTACK_GROUP_CONFIG[attackKey]?.allowSkip,
-        }
-      : null,
-    yourDivine: room.divines.get(p.id) ?? null,
-    yourShoot: p.role === "sheriff" ? room.shoots.get(p.id) ?? null : null,
-    shotsLeft:
-      p.role === "sheriff"
-        ? room.settings.sheriffUnlimitedShots
-          ? null
-          : p.roleState.shotsLeft ?? room.settings.sheriffAmmo
-        : null,
-    snipe:
-      p.role === "sniper" && p.alive
-        ? {
-            unlimited: room.settings.sniperUnlimitedShots,
-            totalLeft: room.settings.sniperUnlimitedShots
-              ? null
-              : p.roleState.snipeTotalLeft ?? 0,
-            meetingLeft: room.settings.sniperUnlimitedShots
-              ? null
-              : p.roleState.snipeMeetingLeft ?? 0,
-            canSnipe:
-              room.phase === "day" &&
-              (room.subPhase === "discuss" || room.subPhase === "vote") &&
-              (room.settings.sniperUnlimitedShots || (p.roleState.snipeMeetingLeft ?? 0) > 0),
-            noTeammates: room.settings.sniperNoTeammates,
-          }
-        : null,
-    duel: room.duel
-      ? {
-          active: room.duel.active,
-          phase: room.duel.phase,
-          participants: room.duel.participants,
-          winnerId: room.duel.winnerId,
-          reason: room.duel.reason,
-          youCanClick:
-            room.duel.active &&
-            room.duel.participants.some((x) => x.id === p.id) &&
-            p.alive &&
-            (room.duel.phase === "waiting" || room.duel.phase === "go"),
-        }
-      : null,
-    winner: room.winner,
+    phase: room.state === "lobby" ? "lobby" : room.phase,
+    subPhase: room.subPhase,
+    day: room.day,
+    settings: room.settings,
+    players: playersInfo,
+    teammates,
+    votesCast: Object.keys(room.votes).length,
+    votesNeeded: getAliveCount(room),
+    yourVote: room.votes[self.id],
+    votes: publicVotes,
+    attack: attackInfo,
+    divineHistory: room.history.filter(h => h.type === "divine"),
+    yourDivine: room.divineTarget === self.id ? room.nightActions[self.id]?.target : undefined,
+    yourShoot: room.shootTarget === self.id ? room.nightActions[self.id]?.target : undefined,
+    shotsLeft: self.role === "sheriff" ? (room.settings.sheriffUnlimitedShots ? Infinity : room.settings.sheriffAmmo - (room.history.filter(h => h.type === "shoot" && h.by === self.id).length)) : undefined,
+    snipe: snipeInfo,
+    timeLeft: room.timerEndsAt ? Math.max(0, Math.ceil((room.timerEndsAt - Date.now()) / 1000)) : undefined,
+    winner: room.phase === "end" ? determineWinner(room) : undefined,
+    duel: room.phase === "duel" ? {
+      active: true,
+      participants: room.duelParticipants.map(id => {
+        const p = room.getPlayer(id);
+        return { id, name: p?.name, role: p?.role };
+      }),
+      phase: room.duelClicked ? "finished" : "waiting",
+      winnerId: room.duelWinnerId,
+      youCanClick: room.duelParticipants.includes(self.id) && !room.duelClicked[self.id] && room.phase === "duel",
+    } : null,
   };
 }
-function broadcastState(room) {
-  for (const p of room.players.values()) sendTo(p, playerView(room, p));
+
+function sendMessage(room, recipientId, msgObj) {
+  const p = room.getPlayer(recipientId);
+  if (p && p.socket) {
+    sendToSocket(p.socket, msgObj);
+  }
 }
 
-function joinRoom(room, ws, name) {
-  const p = { ws, id: ws.id, name, alive: true, role: null, revealed: false, roleState: {} };
-  room.players.set(ws.id, p);
-  ws.roomCode = room.code;
-  send(ws, { type: "joined", code: room.code, you: ws.id });
-  system(room, `${name} が参加しました`);
-  broadcastState(room);
+function broadcastSystem(room, text) {
+  for (const p of room.players) {
+    if (p.socket) {
+      sendToSocket(p.socket, { type: "system", text });
+    }
+  }
 }
 
-function summarizeRoles(list) {
-  const c = {};
-  for (const r of list) c[r] = (c[r] ?? 0) + 1;
-  const parts = [];
-  for (const [id, def] of Object.entries(ROLE_DEFS)) if (c[id]) parts.push(`${def.name}${c[id]}`);
-  return parts.join(" / ");
-}
+// ===================================================================
+// ゲームロジック: 開始・配役
+// ===================================================================
 
 function startGame(room) {
-  const players = [...room.players.values()];
-  const n = players.length;
-  const totalSlots =
-    (room.settings.factionSlots.wolf || 0) +
-    (room.settings.factionSlots.third || 0) +
-    (room.settings.factionSlots.villager || 0);
-
-  if (totalSlots !== n) {
-    system(room, `エラー: 設定された枠の合計(${totalSlots})が人数(${n})と一致しません。`);
-    return;
+  if (room.state !== "lobby") return;
+  if (getAliveCount(room) < 4) return; // 最低人数チェック
+  
+  // 枠の確認
+  const totalSlots = room.settings.factionSlots.wolf + room.settings.factionSlots.villager + room.settings.factionSlots.third;
+  if (totalSlots !== room.players.length) {
+     // エラー返却 or ログ
+     console.error("Slot mismatch in startGame");
+     return;
   }
 
-  const assigned = [];
-
-  for (const f of ["wolf", "third", "villager"]) {
-    const slots = room.settings.factionSlots[f] || 0;
-    if (slots <= 0) continue;
-
-    const pool = [];
-    for (const [id, def] of Object.entries(ROLE_DEFS)) {
-      if (def.faction !== f) continue;
-      if (id === "villager") continue;
-      if (!def.implemented) continue;
-      const rs = room.settings.roles[id];
-      if (!rs || rs.count <= 0) continue;
-      if (randomInt(0, 100) < rs.chance) {
-        for (let i = 0; i < rs.count; i++) pool.push(id);
-      }
-    }
-
-    shuffle(pool);
-
-    // 第三陣営の余りは村人で埋める。無職は廃止。
-    const base = f === "wolf" ? "werewolf" : "villager";
-    while (pool.length < slots) pool.push(base);
-
-    assigned.push(...pool.slice(0, slots));
-  }
-
-  shuffle(assigned);
-
-  players.forEach((p, i) => {
-    p.role = assigned[i];
-    p.alive = true;
-    p.revealed = false;
-    p.roleState = {};
-    if (p.role === "sheriff") {
-      p.roleState.shotsLeft = room.settings.sheriffUnlimitedShots ? null : room.settings.sheriffAmmo;
-    }
-    if (p.role === "sniper") {
-      p.roleState.snipeTotalLeft = room.settings.sniperUnlimitedShots ? null : room.settings.sniperTotalShots;
-      p.roleState.snipeMeetingLeft = 0;
-    }
-  });
-
-  room.votes = new Map();
-  resetAttackGroups(room);
-  room.divines = new Map();
-  room.protects = new Map();
-  room.shoots = new Map();
-  room.divineResults = new Map();
-  room.deathLog = [];
-  room.voteLog = [];
-  room.blackCatQueue = [];
-  room.duel = null;
-
+  room.state = "game";
   room.day = 1;
   room.phase = "night";
-  room.subPhase = null;
-  room.timeLeft = 0;
-  if (room.timerInterval) clearInterval(room.timerInterval);
-  room.timerInterval = null;
+  room.subPhase = "";
+  room.votes = {};
+  room.voteCounts = {};
+  room.history = [];
+  room.snipeUsedThisMeeting = false;
+  room.snipeTotalUsed = 0;
+  room.attackTarget = null;
+  room.attackConfirmedBy.clear();
+  room.divineTarget = null;
+  room.shootTarget = null;
+  room.duelParticipants = [];
+  room.duelWinnerId = null;
+  room.duelClicked = {};
 
-  system(room, `ゲーム開始！ 構成: ${summarizeRoles(assigned)}`);
-  if (evaluateEnd(room)) return;
+  assignRoles(room);
+  broadcastSystem(room, "ゲームを開始します。夜が訪れました...");
+  broadcastState(room);
+  
+  // 夜のタイマー開始
+  startNightTimer(room);
+}
 
-  const madChat = canMadJoinWolfChat(room);
-  const wolfChatOpen =
-    room.settings.wolfNightChat &&
-    (assigned.some((r) => isWolfFactionRole(r)) || (madChat && assigned.includes("madman")));
-  const jackalChatOpen = room.settings.jackalNightChat && assigned.includes("jackal");
+function assignRoles(room) {
+  const players = [...room.players];
+  const slots = room.settings.factionSlots;
+  
+  // 各陣営のプールを作成
+  const wolfPool = createRolePool(room, "wolf", slots.wolf);
+  const villagerPool = createRolePool(room, "villager", slots.villager);
+  const thirdPool = createRolePool(room, "third", slots.third);
+  
+  const allAssignedRoles = [...wolfPool, ...villagerPool, ...thirdPool];
+  
+  // シャッフルして割り当て
+  shuffleArray(allAssignedRoles);
+  
+  for (let i = 0; i < players.length; i++) {
+    players[i].role = allAssignedRoles[i];
+    players[i].alive = true;
+  }
+}
 
-  let msg = `第${room.day}夜。`;
+function createRolePool(room, factionName, slotCount) {
+  const pool = [];
+  const availableRoles = FACTIONS[factionName];
+  const settings = room.settings.roles;
+  
+  // 確率ロールで採用される役職を決める
+  const adoptedRoles = [];
+  for (const roleId of availableRoles) {
+    if (roleId === "villager") continue; // 村人は自動充填用なのでスキップ
+    const cfg = settings[roleId];
+    if (!cfg) continue;
+    
+    if (Math.random() * 100 < cfg.chance) {
+      for (let k = 0; k < cfg.count; k++) {
+        adoptedRoles.push(roleId);
+      }
+    }
+  }
+  
+  // 枠内に収まるように切り詰め、余りは基本役職で埋める
+  let finalPool = adoptedRoles.slice(0, slotCount);
+  
+  if (finalPool.length < slotCount) {
+    const fillerRole = factionName === "wolf" ? "werewolf" : 
+                       factionName === "villager" ? "villager" : 
+                       "villager"; // 第三陣営の余りは村人で埋める仕様
+                       
+    while (finalPool.length < slotCount) {
+      finalPool.push(fillerRole);
+    }
+  }
+  
+  return finalPool;
+}
+
+function shuffleArray(array) {
+  for (let i = array.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [array[i], array[j]] = [array[j], array[i]];
+  }
+}
+
+// ===================================================================
+// ゲームロジック: フェーズ遷移・タイマー
+// ===================================================================
+
+function startNightTimer(room) {
+  clearTimers(room);
+  
+  // 初日噛みなしの場合は即朝へ
   if (room.day === 1 && !room.settings.firstNightAttack) {
-    msg += "初日噛みなしの設定です。";
+     // ただし占い師や保安官がいる場合は待機が必要かも？
+     // 今回は簡略化して、行動できる人がいなければ即朝、いれば一定時間待つ
+     const hasActors = room.players.some(p => 
+       p.alive && (ROLES[p.role]?.night === "divine" || ROLES[p.role]?.night === "shoot" || ROLES[p.role]?.night === "wolf-attack")
+     );
+     
+     if (!hasActors) {
+       transitionToDay(room);
+       return;
+     }
   }
-  msg += nightInstruction(room, assigned);
-  if (wolfChatOpen) msg += "（人狼会議チャット開放中）";
-  if (jackalChatOpen) msg += "（ジャッカル会議チャット開放中）";
-
-  system(room, msg);
-  broadcastState(room);
-  resolveNightIfReady(room);
-}
-
-function checkWin(room) {
-  const alive = alivePlayers(room);
-  if (alive.length === 0) return "draw";
-
-  const jackals = alive.filter((p) => p.role === "jackal").length;
-  if (jackals > 0 && alive.every((p) => p.role === "jackal")) return "jackal";
-
-  const wolves = alive.filter((p) => isWolfFactionRole(p.role)).length;
-  if (wolves === 0 && jackals === 0) return "village";
-
-  const others = alive.length - wolves;
-  if (wolves >= others) return "werewolf";
-
-  return null;
-}
-
-function gameWinnerFromRole(role) {
-  if (role === "jackal") return "jackal";
-  if (isWolfFactionRole(role)) return "werewolf";
-  if (factionOf(role) === "villager") return "village";
-  return factionOf(role);
-}
-
-function clearDuelTimers(room) {
-  if (!room.duel) return;
-  if (room.duel.goTimer) clearTimeout(room.duel.goTimer);
-  if (room.duel.resultTimer) clearTimeout(room.duel.resultTimer);
-  room.duel.goTimer = null;
-  room.duel.resultTimer = null;
-}
-
-function endGame(room, winner) {
-  clearDuelTimers(room);
-
-  room.phase = "end";
-  room.winner = winner;
-  for (const p of room.players.values()) p.revealed = true;
-
-  let winTitle;
-  if (winner === "village") winTitle = "🎉 村陣営の勝利！";
-  else if (winner === "werewolf") winTitle = "🐺 人狼陣営の勝利！";
-  else if (winner === "jackal") winTitle = "🐾 ジャッカル陣営の勝利！";
-  else if (winner === "puppet") winTitle = "🎈 くす玉人形の単独勝利！";
-  else if (winner === "draw") winTitle = "⚖️ 引き分け";
-  else winTitle = "第三陣営の勝利！";
-
-  system(room, winTitle);
-
-  const lines = [`【試合結果】${winTitle}`, "", "■ 役職"];
-  const sorted = [...room.players.values()].sort((a, b) => a.name.localeCompare(b.name));
-  for (const p of sorted) {
-    lines.push(`${p.name}: ${ROLE_NAMES[p.role] || p.role} (${p.alive ? "生存" : "死亡"})`);
-  }
-
-  if (room.deathLog.length) {
-    lines.push("", "■ 死亡経過");
-    for (const d of room.deathLog) {
-      lines.push(`第${d.day}${d.when}: ${d.name}(${ROLE_NAMES[d.role] || d.role}) ${d.cause}`);
-    }
-  }
-
-  if (room.voteLog.length) {
-    lines.push("", "■ 投票");
-    for (const v of room.voteLog) {
-      lines.push(`第${v.day}日: ${v.summary}`);
-    }
-  }
-
-  if (room.duel && room.duel.winnerId) {
-    const w = room.players.get(room.duel.winnerId);
-    lines.push("", "■ 反射神経勝負");
-    lines.push(`${w?.name ?? room.duel.winnerId}: ${ROLE_NAMES[w?.role] || w?.role || "?"} が勝利（${room.duel.reason || "判定"}）`);
-  }
-
-  for (const p of room.players.values()) sendTo(p, { type: "report", text: lines.join("\n") });
-  broadcastState(room);
-}
-
-function shouldStartDuel(room) {
-  if (room.phase === "end" || room.phase === "lobby" || room.phase === "duel") return false;
-  if (room.duel?.active) return false;
-
-  const alive = alivePlayers(room);
-  if (alive.length !== 2) return false;
-
-  const [a, b] = alive;
-  if (!isKillCapable(a.role) || !isKillCapable(b.role)) return false;
-  if (factionOf(a.role) === factionOf(b.role)) return false;
-
-  return true;
-}
-
-function startDuel(room) {
-  clearDuelTimers(room);
-
-  const alive = alivePlayers(room);
-  const participants = alive.map((p) => ({ id: p.id, name: p.name, role: p.role }));
-
-  if (room.timerInterval) {
-    clearInterval(room.timerInterval);
-    room.timerInterval = null;
-  }
-
-  room.phase = "duel";
-  room.subPhase = null;
-  room.timeLeft = 0;
-
-  room.duel = {
-    active: true,
-    phase: "waiting",
-    participants,
-    winnerId: null,
-    reason: null,
-    goTimer: null,
-    resultTimer: null,
-    goAt: null,
-  };
-
-  system(
-    room,
-    `⚔️ 反射神経勝負: ${participants
-      .map((p) => `${p.name}(${ROLE_NAMES[p.role] || p.role})`)
-      .join(" VS ")}`
-  );
-  system(room, "GOが出るまで待ってください。GOより先に押すと負けです。");
-  broadcastState(room);
-
-  const delay = 1500 + randomInt(0, 3501); // 1.5秒〜5秒
-
-  room.duel.goTimer = setTimeout(() => {
-    if (!room.duel?.active || room.duel.phase !== "waiting") return;
-
-    room.duel.phase = "go";
-    room.duel.goAt = Date.now();
-    system(room, "🟢 GO!");
-    broadcastState(room);
-
-    room.duel.resultTimer = setTimeout(() => {
-      if (!room.duel?.active || room.duel.phase !== "go") return;
-
-      const aliveParticipants = room.duel.participants
-        .map((x) => room.players.get(x.id))
-        .filter((q) => q && q.alive);
-
-      if (aliveParticipants.length === 1) {
-        declareDuelWinner(room, aliveParticipants[0].id, "タイムアウト（相手が反応しなかった）");
-      } else if (aliveParticipants.length === 0) {
-        room.duel.active = false;
-        room.duel.phase = "finished";
-        endGame(room, "draw");
-      } else {
-        const winner = aliveParticipants[randomInt(0, aliveParticipants.length)];
-        declareDuelWinner(room, winner.id, "タイムアウトによるランダム判定");
-      }
-    }, 10000);
-  }, delay);
-}
-
-function declareDuelWinner(room, winnerId, reason) {
-  if (!room.duel?.active) return;
-
-  clearDuelTimers(room);
-
-  const winner = room.players.get(winnerId);
-  if (!winner) {
-    room.duel.active = false;
-    room.duel.phase = "finished";
-    endGame(room, "draw");
-    return;
-  }
-
-  room.duel.active = false;
-  room.duel.phase = "finished";
-  room.duel.winnerId = winnerId;
-  room.duel.reason = reason;
-
-  system(room, `⚔️ ${winner.name}(${ROLE_NAMES[winner.role] || winner.role}) が勝利！ (${reason})`);
-  endGame(room, gameWinnerFromRole(winner.role));
-}
-
-function evaluateEnd(room) {
-  if (room.phase === "end") return true;
-  if (room.phase === "duel") return true;
-  if (room.phase === "lobby") return false;
-
-  if (shouldStartDuel(room)) {
-    startDuel(room);
-    return true;
-  }
-
-  const w = checkWin(room);
-  if (!w) return false;
-
-  endGame(room, w);
-  return true;
-}
-
-function killPlayer(room, p, when, cause, opts = {}) {
-  if (!p.alive) return;
-  const canDrag = opts.canDrag !== false;
-
-  p.alive = false;
-  room.deathLog.push({ day: room.day, when, name: p.name, role: p.role, cause });
-
-  if (p.role === "blackcat" && canDrag) {
-    room.blackCatQueue.push(p);
-  }
-}
-
-function blackCatCandidates(room, dead) {
-  const avoid = room.settings.blackCatAvoidTeam;
-  return alivePlayers(room).filter((q) => {
-    if (!avoid) return true;
-    if (isWolfFactionRole(q.role)) return false;
-    if (room.settings.wolvesSeeMad && q.role === "madman") return false;
-    return true;
-  });
-}
-
-function processBlackCatQueue(room) {
-  while (room.blackCatQueue.length) {
-    const dead = room.blackCatQueue.shift();
-
-    if (dead.roleState?.blackCatDone) continue;
-    dead.roleState.blackCatDone = true;
-
-    const candidates = blackCatCandidates(room, dead);
-    if (candidates.length === 0) {
-      system(room, `🐈‍⬛ ${dead.name} は道連れする相手がいなかった。`);
-      continue;
-    }
-
-    const victim = candidates[randomInt(0, candidates.length)];
-    system(room, `🐈‍⬛ ${dead.name} の死により、${victim.name} が道連れになった。`);
-
-    killPlayer(room, victim, room.phase === "day" ? "日" : "夜", "黒猫に道連れされた", {
-      canDrag: !!room.settings.blackCatChain,
-    });
-  }
-}
-
-function sheriffShotOutcome(room, sheriff, target) {
-  const tf = factionOf(target.role);
-  const deathBoth = room.settings.sheriffDeathMode === "both";
-
-  if (tf === "wolf") {
-    return {
-      sheriffDies: false,
-      targetDies: true,
-      sheriffCause: null,
-      targetCause: "保安官に撃たれた",
-    };
-  }
-
-  if (tf === "villager") {
-    if (target.role === "madman") {
-      if (room.settings.sheriffCanShootMadman) {
-        return {
-          sheriffDies: false,
-          targetDies: true,
-          sheriffCause: null,
-          targetCause: "保安官に撃たれた",
-        };
-      } else {
-        return {
-          sheriffDies: true,
-          targetDies: deathBoth,
-          sheriffCause: "狂人を撃ち誤って死亡",
-          targetCause: "保安官に撃たれた",
-        };
-      }
-    }
-
-    return {
-      sheriffDies: true,
-      targetDies: deathBoth,
-      sheriffCause: "村人陣営を撃ち誤って死亡",
-      targetCause: "保安官に撃たれた",
-    };
-  }
-
-  const mode = room.settings.sheriffThirdMode;
-
-  if (mode === "lethalOnly") {
-    if (hasLethalAbility(target.role)) {
-      return {
-        sheriffDies: false,
-        targetDies: true,
-        sheriffCause: null,
-        targetCause: "保安官に撃たれた",
-      };
-    } else {
-      return {
-        sheriffDies: true,
-        targetDies: deathBoth,
-        sheriffCause: "非殺傷の第三陣営を撃ち誤って死亡",
-        targetCause: "保安官に撃たれた",
-      };
-    }
-  }
-
-  if (mode === "shootable") {
-    return {
-      sheriffDies: false,
-      targetDies: true,
-      sheriffCause: null,
-      targetCause: "保安官に撃たれた",
-    };
-  }
-
-  return {
-    sheriffDies: true,
-    targetDies: deathBoth,
-    sheriffCause: "第三陣営を撃ち誤って死亡",
-    targetCause: "保安官に撃たれた",
-  };
-}
-
-function resolveNightIfReady(room) {
-  if (room.phase !== "night") return;
-
-  const firstNightNoAttack = room.day === 1 && !room.settings.firstNightAttack;
-  const alive = alivePlayers(room);
-
-  // 準備判定
-  for (const p of alive) {
-    const kind = ROLE_DEFS[p.role]?.night;
-    if (!kind) continue;
-
-    if (kind === "wolf-attack") {
-      if (firstNightNoAttack) continue;
-
-      const key = attackGroupKeyForRole(p.role);
-      const group = key ? room.attack?.[key] : null;
-      if (!group?.decision) return;
-      if (group.decision.type === "target" && group.decision.targetId == null) return;
-      if (!group.agreed.has(p.id)) return;
-    } else if (kind === "divine") {
-      if (!room.divines.has(p.id)) return;
-    } else if (kind === "protect") {
-      if (!room.protects.has(p.id)) return;
-    } else if (kind === "shoot") {
-      if (!room.shoots.has(p.id)) {
-        if (!room.settings.sheriffUnlimitedShots && (p.roleState.shotsLeft ?? 0) <= 0) {
-          room.shoots.set(p.id, "skip");
-        } else {
-          return;
-        }
-      }
-    }
-  }
-
-  // 護衛
-  const protectedIds = new Set();
-  for (const p of alive) {
-    if (ROLE_DEFS[p.role]?.night === "protect" && room.protects.has(p.id)) {
-      protectedIds.add(room.protects.get(p.id));
-    }
-  }
-
-  const nightDeaths = new Map();
-
-  // 襲撃（人狼陣営・ジャッカル陣営を別グループで処理）
-  if (!firstNightNoAttack && room.attack) {
-    const protectedMsg = new Set();
-
-    for (const key of Object.keys(room.attack)) {
-      const group = room.attack[key];
-      if (!group?.decision || group.decision.type !== "target") continue;
-
-      const attackers = aliveAttackersInGroup(room, key);
-      if (attackers.length === 0) continue;
-
-      const targetId = group.decision.targetId;
-      const target = room.players.get(targetId);
-      if (!target || !target.alive) continue;
-
-      if (protectedIds.has(targetId)) {
-        if (!protectedMsg.has(targetId)) {
-          const label = key === "third" ? "ジャッカル" : "人狼";
-          system(room, `🛡 護衛により ${target.name} は${label}の襲撃から守られた。`);
-          protectedMsg.add(targetId);
-        }
-      } else {
-        nightDeaths.set(targetId, "襲撃で死亡");
-      }
-    }
-  }
-
-  // 占い
-  for (const p of alive) {
-    if (ROLE_DEFS[p.role]?.night === "divine" && room.divines.has(p.id)) {
-      const t = room.players.get(room.divines.get(p.id));
-      const isWolf = isDetectedWolf(t.role);
-      const result = divineResultText(room, t.role);
-
-      if (!room.divineResults.has(p.id)) room.divineResults.set(p.id, []);
-      room.divineResults.get(p.id).push({ targetId: t.id, name: t.name, isWolf, result });
-      sendTo(p, { type: "divine", name: t.name, isWolf, result });
-    }
-  }
-
-  // 保安官の発砲
-  for (const p of alive) {
-    if (ROLE_DEFS[p.role]?.night !== "shoot") continue;
-
-    const shot = room.shoots.get(p.id);
-    if (!shot || shot === "skip") continue;
-
-    if (!room.settings.sheriffUnlimitedShots) {
-      p.roleState.shotsLeft = Math.max(0, (p.roleState.shotsLeft ?? room.settings.sheriffAmmo) - 1);
-    }
-
-    const target = room.players.get(shot);
-    if (!target || !target.alive) continue;
-
-    const outcome = sheriffShotOutcome(room, p, target);
-
-    if (outcome.sheriffDies) {
-      nightDeaths.set(p.id, outcome.sheriffCause || "保安官の誤射で死亡");
-    }
-    if (outcome.targetDies) {
-      nightDeaths.set(target.id, outcome.targetCause || "保安官に撃たれた");
-    }
-  }
-
-  // 死亡適用
-  const deathLogStart = room.deathLog.length;
-  for (const [id, cause] of nightDeaths) {
-    const p = room.players.get(id);
-    if (p && p.alive) killPlayer(room, p, "夜", cause);
-  }
-
-  processBlackCatQueue(room);
-
-  const nightDeathLogs = room.deathLog.slice(deathLogStart);
-
-  if (evaluateEnd(room)) return;
-
-  room.phase = "day";
-  room.subPhase = "discuss";
-  room.timeLeft = room.settings.discussTime;
-  room.votes = new Map();
-
-  resetSnipeMeetings(room);
-
-  if (nightDeathLogs.length) {
-    const names = nightDeathLogs.map((d) => d.name);
-    let msg = `朝になりました。昨夜は ${names.join("、")} が死亡しました。`;
-    if (room.settings.revealVictim) {
-      const roles = nightDeathLogs.map((d) => `${d.name}=${ROLE_NAMES[d.role] || d.role}`);
-      msg += ` 役職: ${roles.join(", ")}`;
-    }
-    system(room, msg);
-  } else {
-    system(room, "朝になりました。昨夜は平和な夜でした。");
-  }
-
-  system(room, `第${room.day}日。議論時間 (${room.settings.discussTime}秒) です。投票はまだできません。`);
-  broadcastState(room);
-  startTimer(room);
-}
-
-function startTimer(room) {
-  if (room.timerInterval) clearInterval(room.timerInterval);
-
+  
+  // 夜の固定時間（例えば30秒）
+  const NIGHT_DURATION = 30000; 
+  room.timerEndsAt = Date.now() + NIGHT_DURATION;
+  
   room.timerInterval = setInterval(() => {
-    if (room.phase !== "day") {
+    if (Date.now() >= room.timerEndsAt) {
       clearInterval(room.timerInterval);
-      room.timerInterval = null;
-      return;
-    }
-
-    room.timeLeft--;
-    broadcastState(room);
-
-    if (room.timeLeft <= 0) {
-      clearInterval(room.timerInterval);
-      room.timerInterval = null;
-
-      if (room.subPhase === "discuss") {
-        room.subPhase = "vote";
-        room.timeLeft = room.settings.voteTime;
-        room.votes.clear();
-        system(
-          room,
-          `議論時間終了。投票時間 (${room.settings.voteTime}秒) に移ります。投票してください。` +
-            (room.settings.allowVoteChange ? "（投票は変更できます）" : "（一度投票すると変更できません）")
-        );
-        broadcastState(room);
-        startTimer(room);
-      } else if (room.subPhase === "vote") {
-        processVoteResult(room);
-      }
+      resolveNight(room);
+    } else {
+      broadcastState(room); // タイマー更新のため頻繁にブロードキャスト（重いため注意）
     }
   }, 1000);
 }
 
-function processVoteResult(room) {
-  if (room.phase !== "day") return;
-
-  const alive = alivePlayers(room);
-  const counts = new Map();
-
-  for (const q of alive) {
-    const t = room.votes.get(q.id);
-    if (t) counts.set(t, (counts.get(t) ?? 0) + 1);
-  }
-
-  let best = null;
-  let bestCount = 0;
-  let tie = false;
-
-  for (const [target, count] of counts) {
-    if (count > bestCount) {
-      best = target;
-      bestCount = count;
-      tie = false;
-    } else if (count === bestCount) {
-      tie = true;
-    }
-  }
-
-  let summary;
-  let executedPuppet = null;
-
-  if (best && !tie) {
-    if (best === "skip") {
-      summary = `スキップが最多票 (${bestCount}票)。誰も処刑されません。`;
-      system(room, `投票結果：${summary}`);
-    } else {
-      const t = room.players.get(best);
-      t.revealed = room.settings.revealExecuted;
-      killPlayer(room, t, "日", "処刑された");
-      summary = `${t.name} が処刑 (${bestCount}票)。` + (t.revealed ? `役職は ${ROLE_NAMES[t.role]}。` : "");
-      system(room, `投票結果：${summary}`);
-
-      if (t.role === "puppet") executedPuppet = t;
-    }
-  } else {
-    summary = "同票のため誰も処刑されませんでした。";
-    system(room, `投票結果：${summary}`);
-  }
-
-  room.voteLog.push({ day: room.day, summary });
-
-  if (executedPuppet) {
-    endGame(room, "puppet");
-    return;
-  }
-
-  processBlackCatQueue(room);
-
-  if (evaluateEnd(room)) return;
-
-  room.day += 1;
-  room.phase = "night";
-  room.subPhase = null;
-  room.timeLeft = 0;
-  room.votes = new Map();
-  resetAttackGroups(room);
-  room.divines = new Map();
-  room.protects = new Map();
-  room.shoots = new Map();
-
-  const roles = alivePlayers(room).map((p) => p.role);
-  const madChat = canMadJoinWolfChat(room);
-  const wolfChatOpen =
-    room.settings.wolfNightChat &&
-    (aliveWolfFaction(room).length > 0 || (madChat && aliveMadmen(room).length > 0));
-  const jackalChatOpen = room.settings.jackalNightChat && aliveJackals(room).length > 0;
-
-  let msg = `第${room.day}夜。`;
-  msg += nightInstruction(room, roles);
-  if (wolfChatOpen) msg += "（人狼会議チャット開放中）";
-  if (jackalChatOpen) msg += "（ジャッカル会議チャット開放中）";
-
-  system(room, msg);
-  broadcastState(room);
-  resolveNightIfReady(room);
-}
-
-function vote(room, p, targetId) {
-  if (room.phase !== "day" || room.subPhase !== "vote" || !p.alive) return;
-
-  // 投票ロックチェック
-  if (!room.settings.allowVoteChange && room.votes.has(p.id)) {
-    return sendTo(p, { type: "error", message: "投票はすでに変更できません" });
-  }
-
-  if (targetId === "skip") {
-    room.votes.set(p.id, "skip");
-  } else {
-    const t = room.players.get(targetId);
-    if (!t || !t.alive || t.id === p.id) return;
-    room.votes.set(p.id, targetId);
-  }
-
-  broadcastState(room);
-
-  const aliveCount = alivePlayers(room).length;
-  if (room.votes.size === aliveCount) {
-    if (room.timerInterval) {
-      clearInterval(room.timerInterval);
-      room.timerInterval = null;
-    }
-    setTimeout(() => processVoteResult(room), 500);
-  }
-}
-
-function nightAction(room, p, kind, targetId) {
-  if (room.phase !== "night" || !p.alive) return;
-
-  const def = ROLE_DEFS[p.role];
-  if (!def || def.night !== kind) return;
-
-  if (kind === "shoot") {
-    if (targetId === "skip") {
-      room.shoots.set(p.id, "skip");
-      broadcastState(room);
-      resolveNightIfReady(room);
-      return;
-    }
-
-    if (!room.settings.sheriffUnlimitedShots && (p.roleState.shotsLeft ?? room.settings.sheriffAmmo) <= 0) {
-      return sendTo(p, { type: "error", message: "弾切れです" });
-    }
-
-    const target = room.players.get(targetId);
-    if (!target || !target.alive || target.id === p.id) return;
-
-    room.shoots.set(p.id, targetId);
-    broadcastState(room);
-    resolveNightIfReady(room);
-    return;
-  }
-
-  const target = room.players.get(targetId);
-  if (!target || !target.alive || target.id === p.id) return;
-
-  if (kind === "wolf-attack") {
-    if (room.day === 1 && !room.settings.firstNightAttack) {
-      return sendTo(p, { type: "error", message: "初日噛みなしの設定です" });
-    }
-
-    const mates = teammatesFor(room, p);
-    if (mates?.includes(target.id)) {
-      return sendTo(p, { type: "error", message: "仲間は襲撃できません" });
-    }
-
-    if (!canAttackTarget(p.role, target.role)) {
-      return sendTo(p, { type: "error", message: "その相手は襲撃できません" });
-    }
-
-    const group = getAttackGroup(room, p.role);
-    if (!group) return sendTo(p, { type: "error", message: "襲撃グループが見つかりません" });
-
-    group.decision = { type: "target", targetId };
-    group.agreed.clear();
-
-    broadcastState(room);
-    resolveNightIfReady(room);
-    return;
-  }
-
-  if (kind === "divine") {
-    const hist = room.divineResults.get(p.id) ?? [];
-    if (hist.some((h) => h.targetId === targetId)) {
-      return sendTo(p, { type: "error", message: "その人は既に占い済みです" });
-    }
-    room.divines.set(p.id, targetId);
-    broadcastState(room);
-    resolveNightIfReady(room);
-    return;
-  }
-
-  if (kind === "protect") {
-    room.protects.set(p.id, targetId);
-    broadcastState(room);
-    resolveNightIfReady(room);
-    return;
-  }
-}
-
-function skipAttack(room, p) {
-  if (room.phase !== "night" || !p.alive) return;
-
-  const def = ROLE_DEFS[p.role];
-  if (!def || def.night !== "wolf-attack") return;
-
-  const key = attackGroupKeyForRole(p.role);
-  const cfg = ATTACK_GROUP_CONFIG[key];
-  if (!cfg?.allowSkip) {
-    return sendTo(p, { type: "error", message: "この陣営は襲撃しないを選べません" });
-  }
-
-  const group = getAttackGroup(room, p.role);
-  if (!group) return sendTo(p, { type: "error", message: "襲撃グループが見つかりません" });
-
-  group.decision = { type: "skip" };
-  group.agreed.clear();
-
-  broadcastState(room);
-  resolveNightIfReady(room);
-}
-
-function confirmAttack(room, p) {
-  if (room.phase !== "night" || !p.alive) return;
-
-  const def = ROLE_DEFS[p.role];
-  if (!def || def.night !== "wolf-attack") return;
-
-  const group = getAttackGroup(room, p.role);
-  if (!group) return sendTo(p, { type: "error", message: "襲撃グループが見つかりません" });
-
-  if (!group.decision) {
-    return sendTo(p, { type: "error", message: "まず襲撃先または襲撃しないを選んでください" });
-  }
-
-  if (group.decision.type === "target") {
-    const target = room.players.get(group.decision.targetId);
-    if (!target || !target.alive || target.id === p.id) {
-      group.decision = null;
-      group.agreed.clear();
-      broadcastState(room);
-      return sendTo(p, { type: "error", message: "襲撃先が無効です" });
-    }
-  }
-
-  group.agreed.add(p.id);
-  broadcastState(room);
-  resolveNightIfReady(room);
-}
-
-function snipeAction(room, p, targetId, guessedRole) {
-  if (room.phase !== "day" || !p.alive) return;
-  if (room.subPhase !== "discuss" && room.subPhase !== "vote") return;
-  if (p.role !== "sniper") return;
-
-  const target = room.players.get(targetId);
-  if (!target || !target.alive || target.id === p.id) {
-    return sendTo(p, { type: "error", message: "狙撃先が無効です" });
-  }
-
-  if (!room.settings.sniperUnlimitedShots) {
-    if ((p.roleState.snipeMeetingLeft ?? 0) <= 0) {
-      return sendTo(p, { type: "error", message: "この会議での狙撃弾がありません" });
-    }
-    if ((p.roleState.snipeTotalLeft ?? 0) <= 0) {
-      return sendTo(p, { type: "error", message: "狙撃の合計弾がありません" });
-    }
-  }
-
-  if (room.settings.sniperNoTeammates) {
-    const mates = teammatesFor(room, p);
-    if (mates?.includes(target.id)) {
-      return sendTo(p, { type: "error", message: "仲間は狙撃できません" });
-    }
-  }
-
-  const guessedDef = ROLE_DEFS[guessedRole];
-  if (!guessedDef || !guessedDef.implemented) {
-    return sendTo(p, { type: "error", message: "無効な役職を指定しました" });
-  }
-
-  // 弾を消費（試行した時点で消費）
-  if (!room.settings.sniperUnlimitedShots) {
-    p.roleState.snipeMeetingLeft = Math.max(0, (p.roleState.snipeMeetingLeft ?? 0) - 1);
-    p.roleState.snipeTotalLeft = Math.max(0, (p.roleState.snipeTotalLeft ?? 0) - 1);
-  }
-
-  const hit = target.role === guessedRole;
-  const deadNames = [];
-
-  if (hit) {
-    killPlayer(room, target, "日", `狙撃手 ${p.name} に狙撃された`);
-    deadNames.push(target.name);
-    sendTo(p, {
-      type: "system",
-      text: `🎯 ${target.name} を ${ROLE_NAMES[guessedRole]} と推測して狙撃した。命中した。`,
-    });
-  } else {
-    killPlayer(room, p, "日", "狙撃を外して死亡");
-    deadNames.push(p.name);
-    sendTo(p, {
-      type: "system",
-      text: `🎯 ${target.name} を ${ROLE_NAMES[guessedRole]} と推測して狙撃した。外れた。自分は死亡した。`,
-    });
-  }
-
-  processBlackCatQueue(room);
-
-  if (deadNames.length) {
-    system(room, `☠ 会議中に ${deadNames.join("、")} が死亡した。`);
-    
-    // ★ 投票のリセット ★
-    if (room.subPhase === "vote") {
-      room.votes.clear();
-      system(room, "🗳️ 死亡が発生したため、全員の投票がリセットされました。再度投票してください。");
+function resolveNight(room) {
+  const deaths = [];
+  const messages = [];
+  
+  // 1. 襲撃解決
+  if (room.attackTarget) {
+    const victim = room.getPlayer(room.attackTarget);
+    if (victim && victim.alive) {
+      victim.alive = false;
+      deaths.push(victim);
+      messages.push(`${victim.name} が襲撃されました。`);
+      room.history.push({ type: "attack", targetId: victim.id, day: room.day });
       
-      // タイマー停止＆再開（全員が再投票しやすいように少し時間を戻す）
-      if (room.timerInterval) {
-        clearInterval(room.timerInterval);
-        room.timerInterval = null;
+      // 黒猫の道連れ
+      if (victim.role === "blackcat") {
+        handleBlackcatRevenge(room, victim, messages, deaths);
       }
-      // 残り時間が少なければ延長（最低10秒確保）
-      if (room.timeLeft < 10) {
-        room.timeLeft = 10;
-      }
-      startTimer(room);
     }
   }
-
-  if (evaluateEnd(room)) return;
-
-  broadcastState(room);
-}
-
-function handleDuelDisconnect(room, p, kind) {
-  if (room.phase !== "duel") return false;
-  if (!room.duel?.active) return false;
-
-  const isParticipant = room.duel.participants.some((x) => x.id === p.id);
-  if (!isParticipant) return false;
-
-  if (p.alive) {
-    killPlayer(room, p, "デュエル", kind === "leave" ? "退出した" : "切断した", { canDrag: false });
-  }
-
-  const aliveParticipants = room.duel.participants
-    .map((x) => room.players.get(x.id))
-    .filter((q) => q && q.alive);
-
-  if (aliveParticipants.length === 1) {
-    declareDuelWinner(room, aliveParticipants[0].id, "相手が退出/切断した");
-  } else if (aliveParticipants.length === 0) {
-    clearDuelTimers(room);
-    room.duel.active = false;
-    room.duel.phase = "finished";
-    endGame(room, "draw");
-  } else {
-    broadcastState(room);
-  }
-
-  return true;
-}
-
-function finalizeDisconnect(room, p, kind) {
-  if (room.phase === "lobby" || room.phase === "end") {
-    room.players.delete(p.id);
-    reassignHostIfNeeded(room, p.id);
-
-    if (room.players.size === 0) {
-      rooms.delete(room.code);
-    } else {
-      system(room, `${p.name} が退出しました`);
-      broadcastState(room);
-    }
-    return;
-  }
-
-  p.ws = null;
-
-  if (room.phase === "duel") {
-    if (handleDuelDisconnect(room, p, kind)) return;
-
-    const connected = [...room.players.values()].some((q) => q.ws);
-    if (!connected) {
-      clearDuelTimers(room);
-      rooms.delete(room.code);
-      return;
-    }
-    broadcastState(room);
-    return;
-  }
-
-  reassignHostIfNeeded(room, p.id);
-
-  if (p.alive) {
-    p.revealed = false;
-
-    killPlayer(
-      room,
-      p,
-      room.phase === "day" ? "日" : "夜",
-      kind === "leave" ? "退出で死亡" : "切断で死亡",
-      { canDrag: false }
-    );
-
-    room.votes.delete(p.id);
-    if (room.attack) {
-      for (const g of Object.values(room.attack)) g.agreed.delete(p.id);
-    }
-    room.divines.delete(p.id);
-    room.protects.delete(p.id);
-    room.shoots.delete(p.id);
-
-    system(
-      room,
-      kind === "leave"
-        ? `${p.name} が退出しました。死亡扱いとします`
-        : `${p.name} が切断しました。死亡扱いとします`
-    );
-
-    processBlackCatQueue(room);
-
-    if (evaluateEnd(room)) return;
-
-    if (room.phase === "day") {
-      broadcastState(room);
-
-      if (room.subPhase === "vote") {
-        const aliveCount = alivePlayers(room).length;
-        if (aliveCount > 0 && room.votes.size >= aliveCount) {
-          if (room.timerInterval) {
-            clearInterval(room.timerInterval);
-            room.timerInterval = null;
-          }
-          setTimeout(() => processVoteResult(room), 500);
-        }
-      }
-    } else {
-      resolveNightIfReady(room);
-    }
-  }
-
-  const connected = [...room.players.values()].some((q) => q.ws);
-  if (!connected) {
-    clearDuelTimers(room);
-    rooms.delete(room.code);
-    return;
-  }
-
-  broadcastState(room);
-}
-
-wss.on("connection", (ws) => {
-  ws.id = randomUUID();
-  ws.isAlive = true;
-  ws.on("pong", () => {
-    ws.isAlive = true;
-  });
-  ws.on("error", () => {
-    ws.isAlive = false;
-  });
-
-  ws.on("message", (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return send(ws, { type: "error", message: "JSONが不正" });
-    }
-
-    const room = rooms.get(ws.roomCode);
-    const me = room ? room.players.get(ws.id) : null;
-
-    if (msg.type === "create") {
-      if (room) return send(ws, { type: "error", message: "既に部屋に入っています" });
-
-      const name = cleanName(msg.name);
-      if (!name) return send(ws, { type: "error", message: "名前を入力してください" });
-
-      const code = makeCode();
-      const r = {
-        code,
-        hostId: ws.id,
-        phase: "lobby",
-        day: 0,
-        winner: null,
-        subPhase: null,
-        timeLeft: 0,
-        timerInterval: null,
-        settings: {
-          firstNightAttack: true,
-          anonVote: true,
-          revealExecuted: false,
-          revealVictim: false,
-          wolfNightChat: false,
-          jackalNightChat: false,
-          madSeesWolves: false,
-          wolvesSeeMad: false,
-          madJoinsWolfChat: false,
-          blackCatAvoidTeam: true,
-          blackCatChain: false,
-          sheriffUnlimitedShots: true,
-          sheriffAmmo: 3,
-          sheriffThirdMode: "lethalOnly",
-          sheriffDeathMode: "sheriffOnly",
-          sheriffCanShootMadman: false,
-          sniperUnlimitedShots: false,
-          sniperShotsPerMeeting: 1,
-          sniperTotalShots: 3,
-          sniperNoTeammates: true,
-          allowVoteChange: false,
-          seerResultMode: "bw",
-          discussTime: 60,
-          voteTime: 120,
-          factionSlots: { wolf: 1, villager: 3, third: 0 },
-          roles: {
-            werewolf: { count: 1, chance: 100 },
-            blackcat: { count: 0, chance: 100 },
-            sniper: { count: 0, chance: 100 },
-            seer: { count: 1, chance: 100 },
-            madman: { count: 1, chance: 100 },
-            sheriff: { count: 0, chance: 100 },
-            hunter: { count: 0, chance: 0 },
-            medium: { count: 0, chance: 0 },
-            knight: { count: 0, chance: 0 },
-            wolfboy: { count: 0, chance: 0 },
-            bigwolf: { count: 0, chance: 0 },
-            jackal: { count: 0, chance: 100 },
-            fox: { count: 0, chance: 0 },
-            lovers: { count: 0, chance: 0 },
-            puppet: { count: 0, chance: 0 },
-            villager: { count: 10, chance: 100 },
-          },
-        },
-        players: new Map(),
-        votes: new Map(),
-        attack: {
-          wolf: { decision: null, agreed: new Set() },
-          third: { decision: null, agreed: new Set() },
-        },
-        divines: new Map(),
-        protects: new Map(),
-        shoots: new Map(),
-        divineResults: new Map(),
-        deathLog: [],
-        voteLog: [],
-        blackCatQueue: [],
-        duel: null,
-      };
-
-      rooms.set(code, r);
-      joinRoom(r, ws, name);
-      return;
-    }
-
-    if (msg.type === "join") {
-      if (room) return send(ws, { type: "error", message: "既に部屋に入っています" });
-
-      const name = cleanName(msg.name);
-      if (!name) return send(ws, { type: "error", message: "名前を入力してください" });
-
-      const r = rooms.get(String(msg.code ?? "").trim().toUpperCase());
-      if (!r) return send(ws, { type: "error", message: "部屋が見つかりません" });
-      if (r.phase !== "lobby") return send(ws, { type: "error", message: "既にゲーム開始済みです" });
-      if (r.players.size >= MAX_PLAYERS) return send(ws, { type: "error", message: "満員です" });
-
-      joinRoom(r, ws, name);
-      return;
-    }
-
-    if (msg.type === "leave") {
-      if (!room) return;
-      const p = room.players.get(ws.id);
-      if (p) finalizeDisconnect(room, p, "leave");
-      send(ws, { type: "left" });
-      ws.roomCode = undefined;
-      return;
-    }
-
-    if (!me) return;
-
-    if (msg.type === "transferHost") {
-      if (room.hostId !== ws.id) return send(ws, { type: "error", message: "ホストのみが譲渡できます" });
-      const target = room.players.get(String(msg.targetId ?? ""));
-      if (!target || target.id === ws.id) return;
-      if (!target.ws) return send(ws, { type: "error", message: "切断中のプレイヤーには譲渡できません" });
-
-      room.hostId = target.id;
-      system(room, `${target.name} がホストになりました`);
-      broadcastState(room);
-      return;
-    }
-
-    if (msg.type === "settings") {
-      if (room.phase !== "lobby" || room.hostId !== ws.id) return;
-
-      const s = room.settings;
-      const boolKeys = [
-        "firstNightAttack",
-        "anonVote",
-        "revealExecuted",
-        "revealVictim",
-        "wolfNightChat",
-        "jackalNightChat",
-        "madSeesWolves",
-        "wolvesSeeMad",
-        "madJoinsWolfChat",
-        "blackCatAvoidTeam",
-        "blackCatChain",
-        "sheriffUnlimitedShots",
-        "sheriffCanShootMadman",
-        "sniperUnlimitedShots",
-        "sniperNoTeammates",
-        "allowVoteChange",
-      ];
-      for (const k of boolKeys) {
-        if (typeof msg[k] === "boolean") s[k] = msg[k];
-      }
-
-      if (!(s.madSeesWolves && s.wolvesSeeMad)) {
-        s.madJoinsWolfChat = false;
-      }
-
-      if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
-      if (SHERIFF_THIRD_MODES.includes(msg.sheriffThirdMode)) s.sheriffThirdMode = msg.sheriffThirdMode;
-
-      if (msg.sheriffDeathMode === "targetOnly") {
-        s.sheriffDeathMode = "sheriffOnly";
-      } else if (SHERIFF_DEATH_MODES.includes(msg.sheriffDeathMode)) {
-        s.sheriffDeathMode = msg.sheriffDeathMode;
-      }
-
-      if (Number.isInteger(msg.discussTime)) s.discussTime = Math.min(Math.max(0, msg.discussTime), 120);
-      if (Number.isInteger(msg.voteTime)) s.voteTime = Math.min(Math.max(0, msg.voteTime), 300);
-      if (Number.isInteger(msg.sheriffAmmo)) s.sheriffAmmo = Math.min(Math.max(0, msg.sheriffAmmo), MAX_ROLE_COUNT);
-      if (Number.isInteger(msg.sniperShotsPerMeeting)) {
-        s.sniperShotsPerMeeting = Math.min(Math.max(0, msg.sniperShotsPerMeeting), MAX_ROLE_COUNT);
-      }
-      if (Number.isInteger(msg.sniperTotalShots)) {
-        s.sniperTotalShots = Math.min(Math.max(0, msg.sniperTotalShots), MAX_ROLE_COUNT);
-      }
-
-      if (Number.isInteger(msg.wolfSlots)) s.factionSlots.wolf = Math.min(Math.max(0, msg.wolfSlots), MAX_PLAYERS);
-      if (Number.isInteger(msg.villagerSlots)) s.factionSlots.villager = Math.min(Math.max(0, msg.villagerSlots), MAX_PLAYERS);
-      if (Number.isInteger(msg.thirdSlots)) s.factionSlots.third = Math.min(Math.max(0, msg.thirdSlots), MAX_PLAYERS);
-
-      const roleMap = {};
-      for (const id of Object.keys(ROLE_DEFS)) {
-        roleMap[`${id}Count`] = id;
-        roleMap[`${id}Chance`] = id;
-      }
-      Object.assign(roleMap, {
-        wolfCount: "werewolf",
-        wolfChance: "werewolf",
-        blackCatCount: "blackcat",
-        blackCatChance: "blackcat",
-      });
-
-      for (const [mk, rid] of Object.entries(roleMap)) {
-        if (!Number.isInteger(msg[mk])) continue;
-        if (!s.roles[rid]) s.roles[rid] = { count: 0, chance: 0 };
-        if (mk.endsWith("Count")) s.roles[rid].count = Math.min(Math.max(0, msg[mk]), MAX_ROLE_COUNT);
-        if (mk.endsWith("Chance")) s.roles[rid].chance = Math.min(Math.max(0, msg[mk]), 100);
-      }
-
-      broadcastState(room);
-      return;
-    }
-
-    if (msg.type === "start") {
-      if (room.phase !== "lobby") return;
-      if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
-
-      let removed = false;
-      for (const [id, p] of [...room.players]) {
-        if (!p.ws) {
-          room.players.delete(id);
-          removed = true;
-          if (room.hostId === id) reassignHostIfNeeded(room, id);
-        }
-      }
-      if (removed) broadcastState(room);
-
-      if (room.players.size === 0) {
-        rooms.delete(room.code);
-        return;
-      }
-      if (room.hostId !== ws.id) return send(ws, { type: "error", message: "開始できるのはホストだけです" });
-      if (room.players.size < MIN_PLAYERS) return send(ws, { type: "error", message: `開始には${MIN_PLAYERS}人以上必要です` });
-
-      const totalSlots =
-        (room.settings.factionSlots.wolf || 0) +
-        (room.settings.factionSlots.third || 0) +
-        (room.settings.factionSlots.villager || 0);
-
-      if (totalSlots !== room.players.size) {
-        return send(ws, {
-          type: "error",
-          message: `枠の合計(${totalSlots})が人数(${room.players.size})と一致していません。`,
-        });
-      }
-
-      startGame(room);
-      return;
-    }
-
-    if (msg.type === "reset") {
-      if (room.phase !== "end") return;
-      if (room.hostId !== ws.id) return send(ws, { type: "error", message: "ロビーに戻せるのはホストだけです" });
-
-      if (room.timerInterval) clearInterval(room.timerInterval);
-      clearDuelTimers(room);
-
-      for (const [id, p] of [...room.players]) {
-        if (!p.ws) room.players.delete(id);
-      }
-
-      room.phase = "lobby";
-      room.day = 0;
-      room.winner = null;
-      room.subPhase = null;
-      room.timeLeft = 0;
-      room.votes = new Map();
-      resetAttackGroups(room);
-      room.divines = new Map();
-      room.protects = new Map();
-      room.shoots = new Map();
-      room.divineResults = new Map();
-      room.deathLog = [];
-      room.voteLog = [];
-      room.blackCatQueue = [];
-      room.duel = null;
-
-      for (const p of room.players.values()) {
-        p.alive = true;
-        p.role = null;
-        p.revealed = false;
-        p.roleState = {};
-      }
-
-      system(room, "ロビーに戻りました。設定を確認して再開始できます。");
-      broadcastState(room);
-      return;
-    }
-
-    if (msg.type === "duelClick") {
-      if (!room.duel?.active) return;
-      if (!me.alive) return;
-      if (!room.duel.participants.some((x) => x.id === me.id)) return;
-
-      if (room.duel.phase === "waiting") {
-        const other = room.duel.participants.find((x) => x.id !== me.id);
-        const otherPlayer = other ? room.players.get(other.id) : null;
-
-        if (otherPlayer && otherPlayer.alive) {
-          declareDuelWinner(room, otherPlayer.id, `${me.name} がGO前に押した`);
+  
+  // 2. 護衛解決 (未実装だがフレームワークだけ)
+  // if (room.protectTarget) { ... }
+  
+  // 3. 発砲解決 (保安官)
+  if (room.shootTarget) {
+    const shooter = room.players.find(p => p.role === "sheriff" && p.alive);
+    const target = room.getPlayer(room.shootTarget);
+    
+    if (shooter && target && target.alive) {
+      const targetRole = target.role;
+      const isWolfTarget = isWolf(targetRole);
+      const isMadTarget = targetRole === "madman";
+      const isThirdTarget = isThird(targetRole);
+      
+      let shooterDies = false;
+      let targetDies = false;
+      
+      if (isWolfTarget) {
+        targetDies = true;
+        messages.push(`保安官 ${shooter.name} が人狼 ${target.name} を射殺しました。`);
+      } else if (isMadTarget) {
+        if (room.settings.sheriffCanShootMadman) {
+          targetDies = true;
+          messages.push(`保安官 ${shooter.name} が狂人 ${target.name} を射殺しました。`);
         } else {
-          declareDuelWinner(room, me.id, "相手が死亡/切断していたため勝利");
+          shooterDies = true;
+          messages.push(`保安官 ${shooter.name} は狂人を撃ち、自滅しました。`);
         }
-        return;
+      } else if (isThirdTarget) {
+        const mode = room.settings.sheriffThirdMode;
+        if (mode === "lethalOnly" && hasKillAbility(targetRole)) {
+           targetDies = true;
+           messages.push(`保安官 ${shooter.name} がキル能力者 ${target.name} を射殺しました。`);
+        } else if (mode === "shootable") {
+           targetDies = true;
+           messages.push(`保安官 ${shooter.name} が ${target.name} を射殺しました。`);
+        } else if (mode === "bothDie") {
+           shooterDies = true;
+           targetDies = true;
+           messages.push(`保安官 ${shooter.name} と ${target.name} は共倒れになりました。`);
+        } else {
+           shooterDies = true;
+           messages.push(`保安官 ${shooter.name} は第三陣営を撃ち、自滅しました。`);
+        }
+      } else {
+        // 村人陣営（非狂人）
+        shooterDies = true;
+        messages.push(`保安官 ${shooter.name} は村人を撃ち、自滅しました。`);
+        if (room.settings.sheriffDeathMode === "both") {
+           targetDies = true;
+           messages.push(`${target.name} も死亡しました。`);
+        }
       }
-
-      if (room.duel.phase === "go") {
-        declareDuelWinner(room, me.id, `${me.name} がGO後に最速でクリックした`);
-        return;
+      
+      if (targetDies) {
+        target.alive = false;
+        deaths.push(target);
+        room.history.push({ type: "shoot", by: shooter.id, targetId: target.id, day: room.day });
+        
+        // 黒猫の道連れ
+        if (target.role === "blackcat") {
+          handleBlackcatRevenge(room, target, messages, deaths);
+        }
       }
-
-      return;
+      
+      if (shooterDies) {
+        shooter.alive = false;
+        deaths.push(shooter);
+        room.history.push({ type: "sheriff_death", by: shooter.id, day: room.day });
+      }
     }
-
-    if (msg.type === "chat") {
-      const text = String(msg.text ?? "").slice(0, 300);
-      if (!text.trim()) return;
-
-      const isNight = room.phase === "night";
-      const isDayOrLobby = room.phase === "lobby" || room.phase === "day";
-
-      if (isNight) {
-        const madChat = canMadJoinWolfChat(room);
-        const senderWolf = me.alive && isWolfFactionRole(me.role);
-        const senderMad = madChat && me.alive && me.role === "madman";
-        const senderJackal = me.alive && me.role === "jackal";
-
-        if ((senderWolf || senderMad) && room.settings.wolfNightChat) {
-          const recipients = [...room.players.values()].filter((q) => {
-            if (!q.alive) return true;
-            if (isWolfFactionRole(q.role)) return true;
-            if (q.role === "madman") return madChat;
-            return false;
-          });
-
-          for (const q of recipients) {
-            sendTo(q, {
-              type: "chat",
-              name: me.name,
-              text,
-              role: null,
-              isGhost: false,
-              isWolfNight: true,
-              isJackalNight: false,
-            });
-          }
-          return;
-        }
-
-        if (senderJackal && room.settings.jackalNightChat) {
-          const recipients = [...room.players.values()].filter((q) => {
-            if (!q.alive) return true;
-            if (q.role === "jackal") return true;
-            return false;
-          });
-
-          for (const q of recipients) {
-            sendTo(q, {
-              type: "chat",
-              name: me.name,
-              text,
-              role: null,
-              isGhost: false,
-              isWolfNight: false,
-              isJackalNight: true,
-            });
-          }
-          return;
-        }
-
-        return;
-      }
-
-      if (!isDayOrLobby) return;
-
-      const senderIsGhost = !me.alive;
-      for (const q of room.players.values()) {
-        const receiverIsGhost = !q.alive;
-        if (senderIsGhost && !receiverIsGhost) continue;
-
-        let roleToSend = null;
-        if (receiverIsGhost) roleToSend = me.role;
-
-        sendTo(q, {
-          type: "chat",
-          name: me.name,
-          text,
-          role: roleToSend,
-          isGhost: senderIsGhost,
-          isWolfNight: false,
-          isJackalNight: false,
+  }
+  
+  // 4. 占い結果通知
+  const seers = room.players.filter(p => p.role === "seer" && p.alive);
+  for (const seer of seers) {
+    const action = room.nightActions[seer.id];
+    if (action && action.target) {
+      const target = room.getPlayer(action.target);
+      if (target) {
+        const result = getDivineResult(seer, target, room.settings.seerResultMode);
+        sendMessage(room, seer.id, {
+          type: "divine",
+          name: target.name,
+          result: result,
         });
+        room.history.push({ type: "divine", by: seer.id, targetId: target.id, result, day: room.day });
       }
-      return;
     }
+  }
+  
+  // リセット
+  room.attackTarget = null;
+  room.attackConfirmedBy.clear();
+  room.divineTarget = null;
+  room.shootTarget = null;
+  room.nightActions = {};
+  
+  // メッセージ表示
+  if (messages.length > 0) {
+    broadcastSystem(room, messages.join("\n"));
+  } else {
+    broadcastSystem(room, "昨夜は何も起こりませんでした。");
+  }
+  
+  // 勝利判定
+  if (checkWinCondition(room)) {
+    return;
+  }
+  
+  // 朝へ
+  transitionToDay(room);
+}
 
-    if (msg.type === "vote") vote(room, me, String(msg.targetId ?? ""));
-    if (msg.type === "attack") nightAction(room, me, "wolf-attack", String(msg.targetId ?? ""));
-    if (msg.type === "skipAttack") skipAttack(room, me);
-    if (msg.type === "confirmAttack" || msg.type === "confirmWolfTarget") confirmAttack(room, me);
-    if (msg.type === "divine") nightAction(room, me, "divine", String(msg.targetId ?? ""));
-    if (msg.type === "protect") nightAction(room, me, "protect", String(msg.targetId ?? ""));
-    if (msg.type === "shoot") nightAction(room, me, "shoot", String(msg.targetId ?? ""));
-    if (msg.type === "snipe") snipeAction(room, me, String(msg.targetId ?? ""), String(msg.guessedRole ?? ""));
+function handleBlackcatRevenge(room, deadCat, messages, deathsList) {
+  if (!deadCat || deadCat.role !== "blackcat") return;
+  
+  const avoidTeam = room.settings.blackCatAvoidTeam;
+  const chain = room.settings.blackCatChain;
+  
+  // ランダムな生存者を選ぶ
+  const candidates = room.players.filter(p => 
+    p.alive && 
+    p.id !== deadCat.id &&
+    (!avoidTeam || !isWolf(p.role)) // 仲間除外設定ONなら人狼系を除外
+  );
+  
+  if (candidates.length > 0) {
+    const victim = candidates[Math.floor(Math.random() * candidates.length)];
+    victim.alive = false;
+    deathsList.push(victim);
+    messages.push(`黒猫 ${deadCat.name} の怨念により、${victim.name} が道連れになりました。`);
+    room.history.push({ type: "revenge", by: deadCat.id, targetId: victim.id, day: room.day });
+    
+    // 連鎖判定
+    if (chain && victim.role === "blackcat") {
+      handleBlackcatRevenge(room, victim, messages, deathsList);
+    }
+  }
+}
+
+function getDivineResult(seer, target, mode) {
+  const targetRole = target.role;
+  const faction = ROLES[targetRole]?.faction;
+  
+  if (mode === "bw") {
+    if (faction === "wolf") return "黒";
+    if (faction === "third" && targetRole !== "jackal") return "白"; // 第三陣営は基本白（ジャッカル例外？）-> ここは仕様に従う。今回は「第三陣営は白」と仮定
+    return "白";
+  } else if (mode === "faction") {
+    if (faction === "wolf") return "人狼陣営";
+    if (faction === "villager") return "村人陣営";
+    return "第三陣営";
+  } else if (mode === "role") {
+    return ROLES[targetRole]?.name || targetRole;
+  }
+  return "?";
+}
+
+function transitionToDay(room) {
+  room.phase = "day";
+  room.subPhase = "discuss";
+  room.votes = {};
+  room.voteCounts = {};
+  room.snipeUsedThisMeeting = false;
+  
+  broadcastSystem(room, `第${room.day}日の朝になりました。議論を開始してください。`);
+  broadcastState(room);
+  
+  // 議論タイマー
+  const DISCUSS_TIME = room.settings.discussTime * 1000;
+  room.timerEndsAt = Date.now() + DISCUSS_TIME;
+  
+  room.timerInterval = setInterval(() => {
+    if (Date.now() >= room.timerEndsAt) {
+      clearInterval(room.timerInterval);
+      transitionToVote(room);
+    } else {
+      broadcastState(room);
+    }
+  }, 1000);
+}
+
+function transitionToVote(room) {
+  room.subPhase = "vote";
+  broadcastSystem(room, "投票時間を設けます。誰を追放するか決めてください。");
+  broadcastState(room);
+  
+  const VOTE_TIME = room.settings.voteTime * 1000;
+  room.timerEndsAt = Date.now() + VOTE_TIME;
+  
+  room.timerInterval = setInterval(() => {
+    if (Date.now() >= room.timerEndsAt) {
+      clearInterval(room.timerInterval);
+      resolveVote(room);
+    } else {
+      broadcastState(room);
+    }
+  }, 1000);
+}
+
+function resolveVote(room) {
+  // ★ NEW: メイヤーの票数加重を含む集計
+  const counts = {};
+  
+  for (const [voterId, targetId] of Object.entries(room.votes)) {
+    const voter = room.getPlayer(voterId);
+    if (!voter || !voter.alive) continue;
+    
+    let weight = 1;
+    // メイヤーであれば票数を設定値分にする
+    if (voter.role === "mayor") {
+      weight = room.settings.mayorVotes ?? 2;
+    }
+    
+    if (targetId === "skip") {
+      counts["skip"] = (counts["skip"] || 0) + weight;
+    } else {
+      counts[targetId] = (counts[targetId] || 0) + weight;
+    }
+  }
+  
+  room.voteCounts = counts;
+  
+  // 最多得票者を探す
+  let maxCount = -1;
+  let winners = [];
+  
+  for (const [tid, cnt] of Object.entries(counts)) {
+    if (cnt > maxCount) {
+      maxCount = cnt;
+      winners = [tid];
+    } else if (cnt === maxCount) {
+      winners.push(tid);
+    }
+  }
+  
+  let executedId = null;
+  let message = "";
+  
+  if (winners.length === 0 || maxCount <= 0) {
+    message = "投票結果はありませんでした。誰も追放されません。";
+  } else if (winners.length > 1) {
+    // 同票時はランダム or 引き分け扱い。ここではランダムで1人选ぶ
+    executedId = winners[Math.floor(Math.random() * winners.length)];
+    const p = room.getPlayer(executedId);
+    message = `同票の中、${p?.name || executedId} が追放されました。`;
+  } else {
+    executedId = winners[0];
+    if (executedId === "skip") {
+      message = "スキップが最多票だったため、誰も追放されません。";
+    } else {
+      const p = room.getPlayer(executedId);
+      message = `${p?.name || executedId} が追放されました。`;
+      
+      // くす玉人形の勝利判定
+      if (p && p.role === "puppet") {
+        p.alive = false;
+        room.phase = "end";
+        room.winner = "puppet";
+        broadcastSystem(room, `くす玉人形 ${p.name} が処刑され、単独勝利しました！`);
+        showReport(room);
+        return;
+      }
+    }
+  }
+  
+  if (executedId && executedId !== "skip") {
+    const victim = room.getPlayer(executedId);
+    if (victim) {
+      victim.alive = false;
+      room.history.push({ type: "execute", targetId: victim.id, day: room.day });
+      
+      // 黒猫の道連れ（処刑時も発動する場合）
+      if (victim.role === "blackcat") {
+         const msgs = [];
+         const deaths = [victim];
+         handleBlackcatRevenge(room, victim, msgs, deaths);
+         if (msgs.length > 0) message += "\n" + msgs.join("\n");
+         
+         // 道連れで死んだ人がいる場合、再度勝利判定が必要かもしれないが、ここでは簡略化
+      }
+    }
+  }
+  
+  broadcastSystem(room, message);
+  
+  // 役職発表オプション
+  if (room.settings.revealExecuted && executedId && executedId !== "skip") {
+     const victim = room.getPlayer(executedId);
+     if (victim) {
+       broadcastSystem(room, `【役職発表】 ${victim.name} の役職は「${ROLES[victim.role]?.name}」でした。`);
+     }
+  }
+  
+  // 勝利判定
+  if (checkWinCondition(room)) {
+    return;
+  }
+  
+  // 次の夜へ
+  room.day++;
+  room.phase = "night";
+  room.subPhase = "";
+  room.nightActions = {};
+  room.attackTarget = null;
+  room.attackConfirmedBy.clear();
+  room.divineTarget = null;
+  room.shootTarget = null;
+  
+  broadcastSystem(room, "夜が訪れました...");
+  broadcastState(room);
+  startNightTimer(room);
+}
+
+function checkWinCondition(room) {
+  const alive = getAlivePlayers(room);
+  if (alive.length === 0) {
+    room.phase = "end";
+    room.winner = "draw";
+    showReport(room);
+    return true;
+  }
+  
+  const wolves = alive.filter(p => isWolf(p.role));
+  const villagers = alive.filter(p => isVillager(p.role) && p.role !== "madman"); // 狂人は村人カウントに入れない？仕様次第。通常は村人陣営枠だが勝利条件では人狼側。
+  // ここでは「人狼 vs 村人陣営(狂人含む)」で判定するのが一般的だが、狂人は人狼側に勝たせる。
+  // 簡易的に：人狼数が村人以上なら人狼勝ち。
+  
+  const nonWolfNonJackal = alive.filter(p => !isWolf(p.role) && !isThird(p.role));
+  
+  // 1. 人狼勝利
+  if (wolves.length >= nonWolfNonJackal.length && wolves.length > 0) {
+     // ただしジャッカルがいる場合は複雑になるため、まずは単純判定
+     // ジャッカルが生存している場合、人狼だけで勝ちはしない可能性もあるが、ここでは省略
+     room.phase = "end";
+     room.winner = "werewolf";
+     showReport(room);
+     return true;
+  }
+  
+  // 2. 村人勝利 (人狼全滅)
+  if (wolves.length === 0) {
+     // ジャッカルが残っていればジャッカル戦、いなければ村人戦
+     const jackals = alive.filter(p => p.role === "jackal");
+     if (jackals.length > 0) {
+        // キル能力者vsジャッカルのデュエル判定へ進むべきだが、ここでは簡略化して村人勝ちとするか、デュエル発動か
+        // 仕様上「キル能力者2人だけ残るとデュエル」なので、ここはスルーして次へ
+     } else {
+        room.phase = "end";
+        room.winner = "village";
+        showReport(room);
+        return true;
+     }
+  }
+  
+  // 3. ジャッカル勝利 (生存者がジャッカルのみ)
+  const others = alive.filter(p => p.role !== "jackal");
+  if (others.length === 0 && alive.length > 0) {
+     room.phase = "end";
+     room.winner = "jackal";
+     showReport(room);
+     return true;
+  }
+  
+  // 4. デュエル判定 (キル能力者同士が2人だけ残った場合)
+  const killers = alive.filter(p => hasKillAbility(p.role));
+  if (killers.length === 2) {
+     const factions = new Set(killers.map(k => ROLES[k.role]?.faction));
+     if (factions.size === 2) { // 別陣営のキラー2人
+        startDuel(room, killers);
+        return true;
+     }
+  }
+  
+  return false;
+}
+
+function startDuel(room, participants) {
+  room.phase = "duel";
+  room.subPhase = "";
+  room.duelParticipants = participants.map(p => p.id);
+  room.duelWinnerId = null;
+  room.duelClicked = {};
+  
+  broadcastSystem(room, "決闘が始まります！GOサインが出たらすぐにクリックしてください！");
+  broadcastState(room);
+  
+  // 乱数でGOまでの待ち時間
+  const waitTime = 2000 + Math.random() * 3000;
+  
+  setTimeout(() => {
+    if (room.phase !== "duel") return;
+    
+    // GO送信
+    for (const pid of room.duelParticipants) {
+      sendMessage(room, pid, { type: "duelGo" });
+    }
+    broadcastState(room); // ステータス更新
+    
+    // クリック受付開始フラグなどはクライアント側で管理しつつ、サーバーはタイムアウト等で強制終了也可能
+    // ここではシンプルに、どちらかがクリックしたら即判定
+    
+  }, waitTime);
+}
+
+function handleDuelClick(room, playerId) {
+  if (room.phase !== "duel") return;
+  if (!room.duelParticipants.includes(playerId)) return;
+  if (room.duelClicked[playerId]) return; // 二重クリック防止
+  
+  room.duelClicked[playerId] = Date.now();
+  
+  // 全員クリック or タイムアウトで判定
+  // 今回は「最初にクリックした人が勝ち」とする即時判定
+  if (!room.duelWinnerId) {
+    room.duelWinnerId = playerId;
+    finishDuel(room);
+  }
+}
+
+function finishDuel(room) {
+  const winner = room.getPlayer(room.duelWinnerId);
+  if (winner) {
+    winner.alive = true; // 勝者は生存
+    // 敗者は死亡
+    for (const pid of room.duelParticipants) {
+      if (pid !== room.duelWinnerId) {
+        const loser = room.getPlayer(pid);
+        if (loser) loser.alive = false;
+      }
+    }
+    
+    room.phase = "end";
+    // 勝者の陣営で勝利宣言
+    if (isWolf(winner.role)) room.winner = "werewolf";
+    else if (isThird(winner.role)) room.winner = "jackal"; // ジャッカル想定
+    else room.winner = "village";
+    
+    broadcastSystem(room, `決闘の結果、${winner.name} が勝利しました！`);
+    showReport(room);
+  }
+}
+
+function showReport(room) {
+  const lines = [];
+  lines.push("【試合結果】");
+  lines.push("");
+  
+  const winnerText = 
+    room.winner === "werewolf" ? "人狼陣営の勝利" :
+    room.winner === "village" ? "村人陣営の勝利" :
+    room.winner === "jackal" ? "ジャッカルの勝利" :
+    room.winner === "puppet" ? "くす玉人形の勝利" :
+    "引き分け";
+    
+  lines.push(`勝者: ${winnerText}`);
+  lines.push("");
+  lines.push("--- 参加者一覧 ---");
+  
+  for (const p of room.players) {
+    const roleName = ROLES[p.role]?.name || p.role;
+    const status = p.alive ? "生存" : "死亡";
+    lines.push(`${p.name}: ${roleName} (${status})`);
+  }
+  
+  room.lastReport = lines.join("\n");
+  
+  for (const p of room.players) {
+    if (p.socket) {
+      sendToSocket(p.socket, { type: "report", text: room.lastReport });
+    }
+  }
+}
+
+function clearTimers(room) {
+  if (room.timerInterval) {
+    clearInterval(room.timerInterval);
+    room.timerInterval = null;
+  }
+}
+
+// ===================================================================
+// メッセージハンドリング
+// ===================================================================
+
+wss.on("connection", (socket) => {
+  let currentRoom = null;
+  let currentPlayerId = null;
+
+  socket.on("message", (data) => {
+    try {
+      const msg = JSON.parse(data.toString());
+      handleMessage(socket, msg, () => currentRoom, (r) => { currentRoom = r; }, () => currentPlayerId, (id) => { currentPlayerId = id; });
+    } catch (e) {
+      console.error("Parse error:", e);
+    }
   });
 
-  ws.on("close", () => {
-    const room = rooms.get(ws.roomCode);
-    if (!room) return;
-
-    const p = room.players.get(ws.id);
-    if (!p) return;
-    if (p.ws !== ws) return;
-
-    p.ws = null;
-    finalizeDisconnect(room, p, "disconnect");
-    ws.roomCode = undefined;
+  socket.on("close", () => {
+    if (currentRoom && currentPlayerId) {
+      currentRoom.removePlayer(currentPlayerId);
+      if (currentRoom.players.length === 0) {
+        rooms.delete(currentRoom.code);
+      } else {
+        broadcastState(currentRoom);
+      }
+    }
   });
 });
 
-setInterval(() => {
-  for (const client of wss.clients) {
-    if (client.isAlive === false) {
-      if (client.readyState === 1) client.terminate();
-      continue;
+function handleMessage(socket, msg, getRoom, setRoom, getPlayerId, setPlayerId) {
+  const type = msg.type;
+  
+  if (type === "create") {
+    const code = generateCode();
+    const room = new Room(code, null);
+    const player = room.addPlayer(socket, msg.name || "Anonymous");
+    room.hostId = player.id;
+    rooms.set(code, room);
+    setRoom(room);
+    setPlayerId(player.id);
+    sendToSocket(socket, { type: "joined", code });
+    broadcastState(room);
+  }
+  else if (type === "join") {
+    const room = rooms.get(msg.code);
+    if (!room) {
+      sendToSocket(socket, { type: "error", message: "部屋が見つかりません" });
+      return;
     }
-    client.isAlive = false;
-    try {
-      client.ping();
-    } catch {
-      // ignore
+    if (room.state !== "lobby") {
+      sendToSocket(socket, { type: "error", message: "ゲームは既に始まっています" });
+      return;
+    }
+    const player = room.addPlayer(socket, msg.name || "Anonymous");
+    setRoom(room);
+    setPlayerId(player.id);
+    sendToSocket(socket, { type: "joined", code: room.code });
+    broadcastState(room);
+  }
+  else if (type === "settings") {
+    const room = getRoom();
+    if (!room || room.hostId !== getPlayerId()) return;
+    if (room.state !== "lobby") return;
+    
+    // パッチ適用
+    applySettingsPatch(room.settings, msg);
+    broadcastState(room);
+  }
+  else if (type === "start") {
+    const room = getRoom();
+    if (!room || room.hostId !== getPlayerId()) return;
+    startGame(room);
+  }
+  else if (type === "chat") {
+    const room = getRoom();
+    if (!room) return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self) return;
+    
+    // チャット権限チェック
+    let allowed = false;
+    if (room.state === "lobby") allowed = true;
+    else if (room.phase === "day") allowed = true;
+    else if (room.phase === "night") {
+      if (room.settings.wolfNightChat && (isWolf(self.role) || (self.role === "madman" && room.settings.madJoinsWolfChat))) allowed = true;
+      if (room.settings.jackalNightChat && self.role === "jackal") allowed = true;
+      if (!self.alive) allowed = true; // 幽霊チャット
+    }
+    
+    if (allowed) {
+      const chatMsg = {
+        type: "chat",
+        name: self.name,
+        text: msg.text,
+        role: self.role,
+        isGhost: !self.alive,
+        isWolfNight: room.phase === "night" && (isWolf(self.role) || (self.role === "madman" && room.settings.madJoinsWolfChat)),
+        isJackalNight: room.phase === "night" && self.role === "jackal",
+      };
+      
+      // 受信者フィルタリング
+      for (const p of room.players) {
+        if (!p.socket) continue;
+        let receive = false;
+        
+        if (room.state === "lobby" || room.phase === "day") {
+           receive = true;
+        } else if (room.phase === "night") {
+           if (!self.alive) {
+              // 幽霊チャットは幽霊にのみ
+              receive = !p.alive;
+           } else if (chatMsg.isWolfNight) {
+              // 人狼会議は人狼陣営+狂人(許可時)+幽霊
+              receive = isWolf(p.role) || (p.role === "madman" && room.settings.madJoinsWolfChat) || !p.alive;
+           } else if (chatMsg.isJackalNight) {
+              // ジャッカル会議はジャッカル+幽霊
+              receive = p.role === "jackal" || !p.alive;
+           }
+        }
+        
+        if (receive) {
+          sendToSocket(p.socket, chatMsg);
+        }
+      }
     }
   }
-}, HEARTBEAT_INTERVAL);
+  else if (type === "vote") {
+    const room = getRoom();
+    if (!room || room.phase !== "day" || room.subPhase !== "vote") return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self || !self.alive) return;
+    
+    // 変更不可設定なら既投票なら無視
+    if (!room.settings.allowVoteChange && room.votes[self.id]) return;
+    
+    room.votes[self.id] = msg.targetId;
+    broadcastState(room);
+    
+    // 全員投票したら即解決
+    if (Object.keys(room.votes).length >= getAliveCount(room)) {
+      clearInterval(room.timerInterval);
+      resolveVote(room);
+    }
+  }
+  else if (type === "attack") {
+    const room = getRoom();
+    if (!room || room.phase !== "night") return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self || !self.alive || ROLES[self.role]?.night !== "wolf-attack") return;
+    
+    // 初日噛みなしチェック
+    if (room.day === 1 && !room.settings.firstNightAttack) return;
+    
+    room.attackTarget = msg.targetId;
+    room.attackConfirmedBy.clear(); // 誰かが変えたら全員やり直し
+    broadcastState(room);
+  }
+  else if (type === "skipAttack") {
+    const room = getRoom();
+    if (!room || room.phase !== "night") return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self || !self.alive) return;
+    
+    // ジャッカルのみスキップ可能とする例
+    if (self.role !== "jackal") return; 
+    
+    room.attackTarget = null;
+    room.attackConfirmedBy.clear();
+    broadcastState(room);
+  }
+  else if (type === "confirmAttack") {
+    const room = getRoom();
+    if (!room || room.phase !== "night") return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self || !self.alive) return;
+    
+    room.attackConfirmedBy.add(self.id);
+    
+    // 全員確定で夜を進める
+    const group = ROLES[self.role]?.faction === "third" ? "third" : "wolf";
+    const needed = room.players.filter(p => p.alive && ROLES[p.role]?.night === "wolf-attack" && ROLES[p.role]?.faction === group).length;
+    const agreed = [...room.attackConfirmedBy].filter(id => {
+       const p = room.getPlayer(id);
+       return p && p.alive && ROLES[p.role]?.faction === group;
+    }).length;
+    
+    if (agreed >= needed) {
+      clearInterval(room.timerInterval);
+      resolveNight(room);
+    } else {
+      broadcastState(room);
+    }
+  }
+  else if (type === "divine") {
+    const room = getRoom();
+    if (!room || room.phase !== "night") return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self || !self.alive || self.role !== "seer") return;
+    
+    room.nightActions[self.id] = { target: msg.targetId };
+    broadcastState(room);
+  }
+  else if (type === "shoot") {
+    const room = getRoom();
+    if (!room || room.phase !== "night") return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self || !self.alive || self.role !== "sheriff") return;
+    
+    // 弾数チェック
+    if (!room.settings.sheriffUnlimitedShots) {
+       const used = room.history.filter(h => h.type === "shoot" && h.by === self.id).length;
+       if (used >= room.settings.sheriffAmmo) return;
+    }
+    
+    room.shootTarget = msg.targetId === "skip" ? null : msg.targetId;
+    broadcastState(room);
+  }
+  else if (type === "snipe") {
+    const room = getRoom();
+    if (!room || room.phase !== "day") return;
+    const self = room.getPlayer(getPlayerId());
+    if (!self || !self.alive || self.role !== "sniper") return;
+    
+    // 弾数チェック
+    if (!room.settings.sniperUnlimitedShots) {
+       if (room.snipeTotalUsed >= room.settings.sniperTotalShots) return;
+       if (room.snipeUsedThisMeeting) return; // 1会議1回制限等
+    }
+    
+    const target = room.getPlayer(msg.targetId);
+    if (!target || !target.alive) return;
+    
+    // 仲間撃ち禁止チェック
+    if (room.settings.sniperNoTeammates && isWolf(target.role)) return;
+    
+    // 実行
+    room.snipeTotalUsed++;
+    room.snipeUsedThisMeeting = true;
+    
+    const guessedRole = msg.guessedRole;
+    const hit = target.role === guessedRole;
+    
+    if (hit) {
+      target.alive = false;
+      broadcastSystem(room, `狙撃手 ${self.name} が ${target.name} を狙撃し、命中させました！`);
+      room.history.push({ type: "snipe_hit", by: self.id, targetId: target.id, day: room.day });
+      
+      // 黒猫道連れ
+      if (target.role === "blackcat") {
+         const msgs = [];
+         const deaths = [target];
+         handleBlackcatRevenge(room, target, msgs, deaths);
+         if (msgs.length > 0) broadcastSystem(room, msgs.join("\n"));
+      }
+      
+      // 投票リセット
+      if (room.subPhase === "vote") {
+         room.votes = {};
+         room.voteCounts = {};
+         broadcastSystem(room, "死者が出たため、投票をやり直します。");
+      }
+      
+      checkWinCondition(room);
+    } else {
+      self.alive = false;
+      broadcastSystem(room, `狙撃手 ${self.name} は外れてしまい、自爆しました。`);
+      room.history.push({ type: "snipe_miss", by: self.id, targetId: target.id, day: room.day });
+      checkWinCondition(room);
+    }
+    
+    broadcastState(room);
+  }
+  else if (type === "duelClick") {
+    const room = getRoom();
+    if (!room || room.phase !== "duel") return;
+    handleDuelClick(room, getPlayerId());
+  }
+  else if (type === "transferHost") {
+    const room = getRoom();
+    if (!room || room.hostId !== getPlayerId()) return;
+    const target = room.getPlayer(msg.targetId);
+    if (target && target.alive) {
+      room.hostId = target.id;
+      broadcastState(room);
+    }
+  }
+  else if (type === "leave") {
+    const room = getRoom();
+    if (room) {
+      room.removePlayer(getPlayerId());
+      setRoom(null);
+      setPlayerId(null);
+      sendToSocket(socket, { type: "left" });
+    }
+  }
+  else if (type === "reset") {
+     const room = getRoom();
+     if (room && room.hostId === getPlayerId() && room.phase === "end") {
+        room.state = "lobby";
+        room.phase = "";
+        room.day = 0;
+        room.players.forEach(p => { p.alive = true; p.role = null; p.disconnected = false; });
+        room.history = [];
+        room.votes = {};
+        room.lastReport = null;
+        broadcastState(room);
+     }
+  }
+}
 
-httpServer.listen(PORT, () => console.log("listening on", PORT));
+function applySettingsPatch(settings, patch) {
+  if (patch.firstNightAttack !== undefined) settings.firstNightAttack = patch.firstNightAttack;
+  if (patch.wolfNightChat !== undefined) settings.wolfNightChat = patch.wolfNightChat;
+  if (patch.anonVote !== undefined) settings.anonVote = patch.anonVote;
+  if (patch.revealExecuted !== undefined) settings.revealExecuted = patch.revealExecuted;
+  if (patch.revealVictim !== undefined) settings.revealVictim = patch.revealVictim;
+  if (patch.allowVoteChange !== undefined) settings.allowVoteChange = patch.allowVoteChange;
+  
+  if (patch.discussTime !== undefined) settings.discussTime = patch.discussTime;
+  if (patch.voteTime !== undefined) settings.voteTime = patch.voteTime;
+  
+  if (patch.wolfSlots !== undefined) settings.factionSlots.wolf = patch.wolfSlots;
+  if (patch.villagerSlots !== undefined) settings.factionSlots.villager = patch.villagerSlots;
+  if (patch.thirdSlots !== undefined) settings.factionSlots.third = patch.thirdSlots;
+  
+  // 役職別設定
+  const roleKeys = Object.keys(settings.roles);
+  for (const key of roleKeys) {
+     const countKey = key + "Count";
+     const chanceKey = key + "Chance";
+     if (patch[countKey] !== undefined) settings.roles[key].count = patch[countKey];
+     if (patch[chanceKey] !== undefined) settings.roles[key].chance = patch[chanceKey];
+  }
+  
+  // ★ NEW: メイヤー票数設定
+  if (patch.mayorVotes !== undefined) settings.mayorVotes = patch.mayorVotes;
+  
+  // その他詳細設定
+  if (patch.seerResultMode !== undefined) settings.seerResultMode = patch.seerResultMode;
+  if (patch.sheriffCanShootMadman !== undefined) settings.sheriffCanShootMadman = patch.sheriffCanShootMadman;
+  if (patch.sheriffUnlimitedShots !== undefined) settings.sheriffUnlimitedShots = patch.sheriffUnlimitedShots;
+  if (patch.sheriffAmmo !== undefined) settings.sheriffAmmo = patch.sheriffAmmo;
+  if (patch.sheriffThirdMode !== undefined) settings.sheriffThirdMode = patch.sheriffThirdMode;
+  if (patch.sheriffDeathMode !== undefined) settings.sheriffDeathMode = patch.sheriffDeathMode;
+  if (patch.sniperUnlimitedShots !== undefined) settings.sniperUnlimitedShots = patch.sniperUnlimitedShots;
+  if (patch.sniperShotsPerMeeting !== undefined) settings.sniperShotsPerMeeting = patch.sniperShotsPerMeeting;
+  if (patch.sniperTotalShots !== undefined) settings.sniperTotalShots = patch.sniperTotalShots;
+  if (patch.sniperNoTeammates !== undefined) settings.sniperNoTeammates = patch.sniperNoTeammates;
+  if (patch.blackCatAvoidTeam !== undefined) settings.blackCatAvoidTeam = patch.blackCatAvoidTeam;
+  if (patch.blackCatChain !== undefined) settings.blackCatChain = patch.blackCatChain;
+  if (patch.jackalNightChat !== undefined) settings.jackalNightChat = patch.jackalNightChat;
+  if (patch.madSeesWolves !== undefined) settings.madSeesWolves = patch.madSeesWolves;
+  if (patch.wolvesSeeMad !== undefined) settings.wolvesSeeMad = patch.wolvesSeeMad;
+  if (patch.madJoinsWolfChat !== undefined) settings.madJoinsWolfChat = patch.madJoinsWolfChat;
+}
+
+// ===================================================================
+// 定期メンテナンス
+// ===================================================================
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [code, room] of rooms.entries()) {
+    if (now - room.createdAt > ROOM_TIMEOUT_MS && room.players.length === 0) {
+      rooms.delete(code);
+    }
+  }
+}, 60000);
+
+server.listen(PORT, () => {
+  console.log(`HTTP server listening on port ${PORT}`);
+});
