@@ -523,6 +523,18 @@ function startGame(room) {
   room.timerInterval = null;
 
   system(room, `ゲーム開始！ 構成: ${summarizeRoles(assigned)}`);
+
+  // ★ 追加: 開始時に各プレイヤーへ役職と味方を個別通知（本人にだけ見える）
+  for (const p of players) {
+    sendTo(p, { type: "system", text: `あなたの役職は ${ROLE_NAMES[p.role] || p.role} です` });
+
+    const mates = teammatesFor(room, p);
+    if (mates && mates.length > 0) {
+      const names = mates.map((id) => room.players.get(id)?.name ?? id).join("、");
+      sendTo(p, { type: "system", text: `あなたの味方は: ${names} です` });
+    }
+  }
+
   if (evaluateEnd(room)) return;
 
   const madChat = canMadJoinWolfChat(room);
