@@ -5,7 +5,20 @@ import http from "http";
 // サーバー起動 & WebSocket設定
 // ===================================================================
 const PORT = process.env.PORT || 8080;
+
+// ★ CORS対策を含むHTTPサーバー作成
 const server = http.createServer((req, res) => {
+  // すべてのオリジンからのアクセスを許可
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+  // プリフライト要求(OPTIONS)への対応
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    return res.end();
+  }
+
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end("Werewolf Server Running\n");
 });
@@ -13,6 +26,8 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server });
 
 console.log(`WebSocket server started on port ${PORT}`);
+
+// ...以降のコードは変更なし...
 
 // ===================================================================
 // 定数・データ定義
