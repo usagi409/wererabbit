@@ -234,7 +234,7 @@ function factionTitle(f) {
   return f === "wolf" ? "人狼陣営" : f === "villager" ? "村人陣営" : "第三陣営";
 }
 function divineResultText(room, role) {
-    const mode = room.settings.seerResultMode;
+  const mode = room.settings.seerResultMode;
   if (mode === "role") return ROLE_NAMES[role] ?? role;
   if (mode === "faction") return factionTitle(seerFactionOf(role));
   return isDetectedWolf(role) ? "黒" : "白";
@@ -1026,12 +1026,16 @@ function resolveNightIfReady(room) {
     }
 
     if (!allowed) {
+      // ★ 修正: 公開メッセージは出さない。死亡者としてのみ扱われる。
+      //   サンタ本人にだけ非公開で通知する。
       nightDeaths.set(p.id, "サンタがプレゼントの配り先を誤って自滅");
-      system(room, `🎅 サンタはプレゼントの配り先を誤り、自滅した。`);
+      sendTo(p, { type: "system", text: "🎅 あなたはプレゼントの配り先を誤り、自滅した。" });
       continue;
     }
 
-    system(room, `🎁 ${target.name} の枕元にプレゼントが届いた。`);
+    if (room.settings.santaRevealRecipient) {
+      system(room, `🎁 ${target.name} の枕元にプレゼントが届いた。`);
+    }
     sendTo(p, { type: "system", text: `${target.name} にプレゼントを配った。（何が起きたかは受け取った本人しか知らない）` });
 
     // 役職配分と同じ方式: 各確率を独立ロール、通った中からランダム1つ
@@ -1642,6 +1646,7 @@ wss.on("connection", (ws) => {
           allowVoteChange: false,
           mayorVotes: 2,
           santaIncludeVillager: true,
+          santaRevealRecipient: true,
           santaSheriffChance: 30,
           santaMayorChance: 30,
           santaMadmateChance: 20,
@@ -1755,6 +1760,7 @@ wss.on("connection", (ws) => {
         "sniperNoTeammates",
         "allowVoteChange",
         "santaIncludeVillager",
+        "santaRevealRecipient",
       ];
       for (const k of boolKeys) {
         if (typeof msg[k] === "boolean") s[k] = msg[k];
