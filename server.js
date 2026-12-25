@@ -11,6 +11,7 @@ const HEARTBEAT_INTERVAL = 15000;
 const DIVINE_MODES = ["faction", "role", "bw"];
 const SHERIFF_THIRD_MODES = ["lethalOnly", "shootable", "bothDie"];
 const SHERIFF_DEATH_MODES = ["sheriffOnly", "both"];
+const SANTA_THIRD_MODES = ["none", "all", "nonLethal"];
 const KILL_NIGHT_KINDS = new Set(["wolf-attack", "shoot", "kill-once"]);
 
 // 襲撃グループ設定
@@ -81,6 +82,13 @@ const ROLE_DEFS = {
     night: null,
     desc: "判定的には村人陣営（占い白・生存カウントも村人側）だが、勝利条件は人狼側。",
   },
+  madmate: {
+    name: "マッドメイト",
+    faction: "villager",
+    implemented: true,
+    night: null,
+    desc: "サンタのプレゼントで生まれる裏切り者。狂人と同様に村人陣営判定だが勝利条件は人狼側。",
+  },
   sheriff: {
     name: "保安官",
     faction: "villager",
@@ -89,12 +97,18 @@ const ROLE_DEFS = {
     desc: "夜に1人を発砲できる。村人陣営を撃つと保安官が死亡する。設定により相手も死亡する。",
   },
   mayor: {
-    // ★ 追加: メイヤー
     name: "メイヤー",
     faction: "villager",
     implemented: true,
     night: null,
     desc: "村人陣営。投票時に通常より多い票（設定票数）を持つ。それ以外は普通の村人。",
+  },
+  santa: {
+    name: "サンタクロース",
+    faction: "villager",
+    implemented: true,
+    night: "gift",
+    desc: "村人陣営。毎夜、生存者1人の枕元にプレゼントを置ける。受け取った者は確率で保安官/メイヤー/マッドメイト/(村人)に変化するが、結果は本人しか知らない。人狼陣営や設定外の第三陣営に配ると自滅する。",
   },
   hunter: {
     name: "狩人",
@@ -172,11 +186,11 @@ const send = (ws, obj) => {
 const sendTo = (p, obj) => send(p.ws, obj);
 const alivePlayers = (room) => [...room.players.values()].filter((p) => p.alive);
 const aliveWolfFaction = (room) => alivePlayers(room).filter((p) => isWolfFactionRole(p.role));
-const aliveMadmen = (room) => alivePlayers(room).filter((p) => p.role === "madman");
+const aliveMadmen = (room) => alivePlayers(room).filter((p) => isMadRole(p.role));
 const aliveJackals = (room) => alivePlayers(room).filter((p) => p.role === "jackal");
 const nameIn = (room, id) => room.players.get(id)?.name ?? id;
 
-// ★ 追加: メイヤーの票重み
+// メイヤーの票重み
 function voteWeightOf(room, p) {
   return p.role === "mayor" ? Math.max(1, room.settings.mayorVotes ?? 2) : 1;
 }
@@ -206,6 +220,9 @@ function factionOf(role) {
 function isWolfFactionRole(role) {
   return ROLE_DEFS[role]?.faction === "wolf";
 }
+function isMadRole(role) {
+  return role === "madman" || role === "madmate";
+}
 function seerFactionOf(role) {
   const def = ROLE_DEFS[role];
   return def?.seerAs || def?.faction || "third";
@@ -217,7 +234,7 @@ function factionTitle(f) {
   return f === "wolf" ? "人狼陣営" : f === "villager" ? "村人陣営" : "第三陣営";
 }
 function divineResultText(room, role) {
-  const mode = room.settings.seerResultMode;
+    const mode = room.settings.seerResultMode;
   if (mode === "role") return ROLE_NAMES[role] ?? role;
   if (mode === "faction") return factionTitle(seerFactionOf(role));
   return isDetectedWolf(role) ? "黒" : "白";
@@ -313,6 +330,9 @@ function nightInstruction(room, roles) {
   if (roles.some((r) => ROLE_DEFS[r]?.night === "protect")) {
     parts.push("狩人は護衛先を");
   }
+  if (roles.some((r) => ROLE_DEFS[r]?.night === "gift")) {
+    parts.push("サンタはプレゼント先を");
+  }
 
   if (parts.length === 0) return "今夜は誰も行動しません。";
   return parts.join("、") + "選んでください。";
@@ -324,7 +344,7 @@ function teammatesFor(room, p) {
   if (isWolfFactionRole(p.role)) {
     const ids = all.filter((q) => isWolfFactionRole(q.role) && q.id !== p.id).map((q) => q.id);
     if (room.settings.wolvesSeeMad) {
-      ids.push(...all.filter((q) => q.role === "madman").map((q) => q.id));
+      ids.push(...all.filter((q) => isMadRole(q.role)).map((q) => q.id));
     }
     return ids.length ? ids : null;
   }
@@ -334,7 +354,7 @@ function teammatesFor(room, p) {
     return ids.length ? ids : null;
   }
 
-  if (p.role === "madman" && room.settings.madSeesWolves) {
+  if (isMadRole(p.role) && room.settings.madSeesWolves) {
     const ids = all.filter((q) => isWolfFactionRole(q.role)).map((q) => q.id);
     return ids.length ? ids : null;
   }
@@ -387,6 +407,7 @@ function playerView(room, p) {
       : null,
     yourDivine: room.divines.get(p.id) ?? null,
     yourShoot: p.role === "sheriff" ? room.shoots.get(p.id) ?? null : null,
+    yourGift: p.role === "santa" ? room.gifts.get(p.id) ?? null : null,
     shotsLeft:
       p.role === "sheriff"
         ? room.settings.sheriffUnlimitedShots
@@ -509,6 +530,7 @@ function startGame(room) {
   room.divines = new Map();
   room.protects = new Map();
   room.shoots = new Map();
+  room.gifts = new Map();
   room.divineResults = new Map();
   room.deathLog = [];
   room.voteLog = [];
@@ -524,7 +546,7 @@ function startGame(room) {
 
   system(room, `ゲーム開始！ 構成: ${summarizeRoles(assigned)}`);
 
-  // ★ 追加: 開始時に各プレイヤーへ役職と味方を個別通知（本人にだけ見える）
+  // 開始時に各プレイヤーへ役職と味方を個別通知（本人にだけ見える）
   for (const p of players) {
     sendTo(p, { type: "system", text: `あなたの役職は ${ROLE_NAMES[p.role] || p.role} です` });
 
@@ -540,7 +562,7 @@ function startGame(room) {
   const madChat = canMadJoinWolfChat(room);
   const wolfChatOpen =
     room.settings.wolfNightChat &&
-    (assigned.some((r) => isWolfFactionRole(r)) || (madChat && assigned.includes("madman")));
+    (assigned.some((r) => isWolfFactionRole(r)) || (madChat && assigned.some((r) => isMadRole(r))));
   const jackalChatOpen = room.settings.jackalNightChat && assigned.includes("jackal");
 
   let msg = `第${room.day}夜。`;
@@ -770,7 +792,7 @@ function blackCatCandidates(room, dead) {
   return alivePlayers(room).filter((q) => {
     if (!avoid) return true;
     if (isWolfFactionRole(q.role)) return false;
-    if (room.settings.wolvesSeeMad && q.role === "madman") return false;
+    if (room.settings.wolvesSeeMad && isMadRole(q.role)) return false;
     return true;
   });
 }
@@ -811,7 +833,7 @@ function sheriffShotOutcome(room, sheriff, target) {
   }
 
   if (tf === "villager") {
-    if (target.role === "madman") {
+    if (isMadRole(target.role)) {
       if (room.settings.sheriffCanShootMadman) {
         return {
           sheriffDies: false,
@@ -823,7 +845,7 @@ function sheriffShotOutcome(room, sheriff, target) {
         return {
           sheriffDies: true,
           targetDies: deathBoth,
-          sheriffCause: "狂人を撃ち誤って死亡",
+          sheriffCause: "狂人系役職を撃ち誤って死亡",
           targetCause: "保安官に撃たれた",
         };
       }
@@ -905,6 +927,8 @@ function resolveNightIfReady(room) {
           return;
         }
       }
+    } else if (kind === "gift") {
+      if (!room.gifts.has(p.id)) return;
     }
   }
 
@@ -980,6 +1004,55 @@ function resolveNightIfReady(room) {
     if (outcome.targetDies) {
       nightDeaths.set(target.id, outcome.targetCause || "保安官に撃たれた");
     }
+  }
+
+  // サンタのプレゼント（役職変化・自滅判定）
+  for (const p of alive) {
+    if (ROLE_DEFS[p.role]?.night !== "gift") continue;
+
+    const g = room.gifts.get(p.id);
+    if (!g || g === "skip") continue;
+
+    const target = room.players.get(g);
+    if (!target || !target.alive || target.id === p.id) continue;
+
+    const tf = factionOf(target.role);
+    let allowed = true;
+    if (tf === "wolf") allowed = false;
+    else if (tf === "third") {
+      const mode = room.settings.santaThirdMode;
+      if (mode === "none") allowed = false;
+      else if (mode === "nonLethal") allowed = !hasLethalAbility(target.role);
+    }
+
+    if (!allowed) {
+      nightDeaths.set(p.id, "サンタがプレゼントの配り先を誤って自滅");
+      system(room, `🎅 サンタはプレゼントの配り先を誤り、自滅した。`);
+      continue;
+    }
+
+    system(room, `🎁 ${target.name} の枕元にプレゼントが届いた。`);
+    sendTo(p, { type: "system", text: `${target.name} にプレゼントを配った。（何が起きたかは受け取った本人しか知らない）` });
+
+    // 役職配分と同じ方式: 各確率を独立ロール、通った中からランダム1つ
+    const table = [];
+    if (randomInt(0, 100) < room.settings.santaSheriffChance) table.push("sheriff");
+    if (randomInt(0, 100) < room.settings.santaMayorChance) table.push("mayor");
+    if (randomInt(0, 100) < room.settings.santaMadmateChance) table.push("madmate");
+    if (room.settings.santaIncludeVillager && randomInt(0, 100) < room.settings.santaVillagerChance) table.push("villager");
+
+    if (table.length === 0) {
+      sendTo(target, { type: "system", text: "🎁 プレゼントを受け取った…が、中身はハズレのようだ。" });
+      continue;
+    }
+
+    const newRole = table[randomInt(0, table.length)];
+    target.role = newRole;
+    target.roleState = {};
+    if (newRole === "sheriff") {
+      target.roleState.shotsLeft = room.settings.sheriffUnlimitedShots ? null : room.settings.sheriffAmmo;
+    }
+    sendTo(target, { type: "system", text: `🎁 プレゼントを受け取った: あなたは今後 ${ROLE_NAMES[newRole]} だ！` });
   }
 
   // 死亡適用
@@ -1060,7 +1133,7 @@ function processVoteResult(room) {
   const alive = alivePlayers(room);
   const counts = new Map();
 
-  // ★ 修正: メイヤーの票は重み付きで集計
+  // メイヤーの票は重み付きで集計
   for (const q of alive) {
     const t = room.votes.get(q.id);
     if (t) counts.set(t, (counts.get(t) ?? 0) + voteWeightOf(room, q));
@@ -1121,6 +1194,7 @@ function processVoteResult(room) {
   room.divines = new Map();
   room.protects = new Map();
   room.shoots = new Map();
+  room.gifts = new Map();
 
   const roles = alivePlayers(room).map((p) => p.role);
   const madChat = canMadJoinWolfChat(room);
@@ -1189,6 +1263,21 @@ function nightAction(room, p, kind, targetId) {
     if (!target || !target.alive || target.id === p.id) return;
 
     room.shoots.set(p.id, targetId);
+    broadcastState(room);
+    resolveNightIfReady(room);
+    return;
+  }
+
+  if (kind === "gift") {
+    if (targetId === "skip") {
+      room.gifts.set(p.id, "skip");
+      broadcastState(room);
+      resolveNightIfReady(room);
+      return;
+    }
+    const giftTarget = room.players.get(targetId);
+    if (!giftTarget || !giftTarget.alive || giftTarget.id === p.id) return;
+    room.gifts.set(p.id, targetId);
     broadcastState(room);
     resolveNightIfReady(room);
     return;
@@ -1451,6 +1540,7 @@ function finalizeDisconnect(room, p, kind) {
     room.divines.delete(p.id);
     room.protects.delete(p.id);
     room.shoots.delete(p.id);
+    room.gifts.delete(p.id);
 
     system(
       room,
@@ -1550,7 +1640,13 @@ wss.on("connection", (ws) => {
           sniperTotalShots: 3,
           sniperNoTeammates: true,
           allowVoteChange: false,
-          mayorVotes: 2, // ★ 追加: メイヤーの票数（デフォルト2）
+          mayorVotes: 2,
+          santaIncludeVillager: true,
+          santaSheriffChance: 30,
+          santaMayorChance: 30,
+          santaMadmateChance: 20,
+          santaVillagerChance: 20,
+          santaThirdMode: "none",
           seerResultMode: "bw",
           discussTime: 60,
           voteTime: 120,
@@ -1561,8 +1657,10 @@ wss.on("connection", (ws) => {
             sniper: { count: 0, chance: 100 },
             seer: { count: 1, chance: 100 },
             madman: { count: 1, chance: 100 },
+            madmate: { count: 0, chance: 0 },
             sheriff: { count: 0, chance: 100 },
-            mayor: { count: 0, chance: 100 }, // ★ 追加
+            mayor: { count: 0, chance: 100 },
+            santa: { count: 0, chance: 100 },
             hunter: { count: 0, chance: 0 },
             medium: { count: 0, chance: 0 },
             knight: { count: 0, chance: 0 },
@@ -1584,6 +1682,7 @@ wss.on("connection", (ws) => {
         divines: new Map(),
         protects: new Map(),
         shoots: new Map(),
+        gifts: new Map(),
         divineResults: new Map(),
         deathLog: [],
         voteLog: [],
@@ -1655,6 +1754,7 @@ wss.on("connection", (ws) => {
         "sniperUnlimitedShots",
         "sniperNoTeammates",
         "allowVoteChange",
+        "santaIncludeVillager",
       ];
       for (const k of boolKeys) {
         if (typeof msg[k] === "boolean") s[k] = msg[k];
@@ -1666,6 +1766,7 @@ wss.on("connection", (ws) => {
 
       if (DIVINE_MODES.includes(msg.seerResultMode)) s.seerResultMode = msg.seerResultMode;
       if (SHERIFF_THIRD_MODES.includes(msg.sheriffThirdMode)) s.sheriffThirdMode = msg.sheriffThirdMode;
+      if (SANTA_THIRD_MODES.includes(msg.santaThirdMode)) s.santaThirdMode = msg.santaThirdMode;
 
       if (msg.sheriffDeathMode === "targetOnly") {
         s.sheriffDeathMode = "sheriffOnly";
@@ -1682,9 +1783,11 @@ wss.on("connection", (ws) => {
       if (Number.isInteger(msg.sniperTotalShots)) {
         s.sniperTotalShots = Math.min(Math.max(0, msg.sniperTotalShots), MAX_ROLE_COUNT);
       }
-      // ★ 追加: メイヤー票数
       if (Number.isInteger(msg.mayorVotes)) {
         s.mayorVotes = Math.min(Math.max(1, msg.mayorVotes), 5);
+      }
+      for (const k of ["santaSheriffChance", "santaMayorChance", "santaMadmateChance", "santaVillagerChance"]) {
+        if (Number.isInteger(msg[k])) s[k] = Math.min(Math.max(0, msg[k]), 100);
       }
 
       if (Number.isInteger(msg.wolfSlots)) s.factionSlots.wolf = Math.min(Math.max(0, msg.wolfSlots), MAX_PLAYERS);
@@ -1772,6 +1875,7 @@ wss.on("connection", (ws) => {
       room.divines = new Map();
       room.protects = new Map();
       room.shoots = new Map();
+      room.gifts = new Map();
       room.divineResults = new Map();
       room.deathLog = [];
       room.voteLog = [];
@@ -1825,14 +1929,14 @@ wss.on("connection", (ws) => {
       if (isNight) {
         const madChat = canMadJoinWolfChat(room);
         const senderWolf = me.alive && isWolfFactionRole(me.role);
-        const senderMad = madChat && me.alive && me.role === "madman";
+        const senderMad = madChat && me.alive && isMadRole(me.role);
         const senderJackal = me.alive && me.role === "jackal";
 
         if ((senderWolf || senderMad) && room.settings.wolfNightChat) {
           const recipients = [...room.players.values()].filter((q) => {
             if (!q.alive) return true;
             if (isWolfFactionRole(q.role)) return true;
-            if (q.role === "madman") return madChat;
+            if (isMadRole(q.role)) return madChat;
             return false;
           });
 
@@ -1904,6 +2008,7 @@ wss.on("connection", (ws) => {
     if (msg.type === "divine") nightAction(room, me, "divine", String(msg.targetId ?? ""));
     if (msg.type === "protect") nightAction(room, me, "protect", String(msg.targetId ?? ""));
     if (msg.type === "shoot") nightAction(room, me, "shoot", String(msg.targetId ?? ""));
+    if (msg.type === "gift") nightAction(room, me, "gift", String(msg.targetId ?? ""));
     if (msg.type === "snipe") snipeAction(room, me, String(msg.targetId ?? ""), String(msg.guessedRole ?? ""));
   });
 
